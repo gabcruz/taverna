@@ -2777,9 +2777,12 @@ function desenharOnboardingTaverna() {
         <label class="f" style="text-align:left">Nome da sua obra principal</label>
         <input type="text" id="ob-obra" value="${esc(curName)}" placeholder="Ex.: Crônicas de Eldoria" style="width:100%;margin-bottom:14px">
         <div style="text-align:left;background:rgba(15,12,10,.75);border:1px solid rgba(212,167,89,.22);border-radius:10px;padding:12px 14px;margin-bottom:16px">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;flex-wrap:wrap">
             <b style="font-size:12.5px">Google Apps Script (opcional)</b>
-            <button type="button" class="btn sm ghost" id="ob-dl-gs" style="font-size:11.5px">⬇ Baixar Codigo.gs</button>
+            <div class="row" style="gap:6px">
+              <button type="button" class="btn sm ghost" id="ob-help-gs" style="font-size:11.5px">❓ Tutorial</button>
+              <button type="button" class="btn sm ghost" id="ob-dl-gs" style="font-size:11.5px">⬇ Baixar Codigo.gs</button>
+            </div>
           </div>
           <p class="faint" style="margin:0 0 8px;font-size:11.5px;line-height:1.4">Só precisa se quiser links fixos de leitura ou ranking online. Dá para configurar depois em Ajustes.</p>
           <input type="url" id="ob-gas" value="${esc(state.settings.gasUrl || "")}" placeholder="https://script.google.com/macros/s/…/exec" style="width:100%;font-size:12px">
@@ -2790,6 +2793,7 @@ function desenharOnboardingTaverna() {
         </div>
       `);
       $("#ob-b3", el).onclick = () => { fase = "passo2"; renderPhase(); };
+      $("#ob-help-gs", el).onclick = () => ACT["gas-help"]();
       $("#ob-dl-gs", el).onclick = () => ACT["gas-dl-script"]();
       $("#ob-finish", el).onclick = async () => {
         const tav = ($("#ob-tav", el)?.value || "").trim() || "Taverna";
@@ -6474,6 +6478,7 @@ function vAjustes() {
     <p class="muted" style="line-height:1.5;margin-top:0">Cole a URL do Web App do Google Apps Script para que os links de leitura gerados sejam <b>fixos e editáveis</b> sem precisar reenviar outra URL ao leitor (e também para buscar o ranking online).</p>
     <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
       <input type="url" value="${esc(state.settings.gasUrl || DEFAULT_GAS_URL || "")}" data-chg="gas-url" placeholder="https://script.google.com/macros/s/…/exec" style="flex:1;min-width:240px">
+      <button type="button" class="btn sm ghost" data-act="gas-help" title="Ver passo a passo de como configurar o Google Apps Script">❓ Tutorial</button>
       <button type="button" class="btn sm" data-act="gas-dl-script" title="Baixar o arquivo Codigo.gs pronto para colar no Google Apps Script">⬇ Baixar script (Codigo.gs)</button>
     </div>
   </section>
@@ -7750,6 +7755,28 @@ const ACT = {
   },
   "vol-desvinc-mundo": a => { const v = getVolumes().find(x => x.id === a.dataset.vol); if (v?.fichasIds) { v.fichasIds = v.fichasIds.filter(id => id !== a.dataset.ficha); save(); render(); } },
   "vol-mapa-up": a => { const inp = document.createElement("input"); inp.type = "file"; inp.accept = "image/*"; inp.onchange = () => { const f = inp.files?.[0]; if (!f) return; const r = new FileReader(); r.onload = () => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) { v.mapa = String(r.result || ""); save(); render(); toast("Mapa anexado ao volume."); } }; r.readAsDataURL(f); }; inp.click(); },
+  "gas-help": () => {
+    const m = document.createElement("div"); m.className = "modal"; m.style.zIndex = "10050";
+    m.innerHTML = `<div class="mbox" style="max-width:540px">
+      <div class="toprow" style="margin-bottom:10px"><h3>❓ Como configurar o Google Apps Script</h3><button class="btn sm ghost" id="gh-c">✕</button></div>
+      <p class="muted" style="margin-top:0;font-size:13px">Ele serve para criar <b>links de leitura fixos e editáveis</b> e para buscar o <b>ranking do Illusia</b> na versão online:</p>
+      <ol style="margin:0 0 14px;padding-left:20px;font-size:13px;line-height:1.65;color:var(--text)">
+        <li>Clique em <b>⬇ Baixar script (Codigo.gs)</b> e abra o arquivo num bloco de notas.</li>
+        <li>Acesse <a href="https://script.google.com/" target="_blank" rel="noreferrer" style="color:var(--gold,#e4be73)">script.google.com</a> e clique em <b>Novo projeto</b>.</li>
+        <li>Apague tudo que vier no editor, cole o conteúdo do <code>Codigo.gs</code> e salve (<code>Ctrl+S</code>).</li>
+        <li>No menu ao lado de <i>Depuração</i>, escolha <b><code>autorizar</code></b> e clique em <b>▶ Executar</b> → <b>Revisar permissões</b> → sua conta → <b>Avançado</b> → <b>Acessar… (não seguro)</b> → <b>Permitir</b>.</li>
+        <li>Clique em <b>Implantar</b> → <b>Nova implantação</b> → tipo <b>App da Web</b> (⚙) → em <i>Quem pode acessar</i>, selecione <b>Qualquer pessoa</b> → <b>Implantar</b>.</li>
+        <li>Copie a <b>URL do App da Web</b> (termina em <code>/exec</code>) e cole no campo do aplicativo.</li>
+      </ol>
+      <div class="mact" style="justify-content:space-between">
+        <button type="button" class="btn sm" id="gh-dl">⬇ Baixar Codigo.gs</button>
+        <button type="button" class="btn primary" id="gh-ok">Entendi</button>
+      </div>
+    </div>`;
+    document.body.appendChild(m);
+    $("#gh-c", m).onclick = $("#gh-ok", m).onclick = () => m.remove();
+    $("#gh-dl", m).onclick = () => ACT["gas-dl-script"]();
+  },
   "gas-dl-script": () => {
     const code = `function fetchIllusiaPeriod_(period, query, month) {
   var perPage = period === "today" ? 20 : 50;
@@ -8136,6 +8163,28 @@ function autorizar() {
   },
   "vol-desvinc-mundo": a => { const v = getVolumes().find(x => x.id === a.dataset.vol); if (v?.fichasIds) { v.fichasIds = v.fichasIds.filter(id => id !== a.dataset.ficha); save(); render(); } },
   "vol-mapa-up": a => { const inp = document.createElement("input"); inp.type = "file"; inp.accept = "image/*"; inp.onchange = () => { const f = inp.files?.[0]; if (!f) return; const r = new FileReader(); r.onload = () => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) { v.mapa = String(r.result || ""); save(); render(); toast("Mapa anexado ao volume."); } }; r.readAsDataURL(f); }; inp.click(); },
+  "gas-help": () => {
+    const m = document.createElement("div"); m.className = "modal"; m.style.zIndex = "10050";
+    m.innerHTML = `<div class="mbox" style="max-width:540px">
+      <div class="toprow" style="margin-bottom:10px"><h3>❓ Como configurar o Google Apps Script</h3><button class="btn sm ghost" id="gh-c">✕</button></div>
+      <p class="muted" style="margin-top:0;font-size:13px">Ele serve para criar <b>links de leitura fixos e editáveis</b> e para buscar o <b>ranking do Illusia</b> na versão online:</p>
+      <ol style="margin:0 0 14px;padding-left:20px;font-size:13px;line-height:1.65;color:var(--text)">
+        <li>Clique em <b>⬇ Baixar script (Codigo.gs)</b> e abra o arquivo num bloco de notas.</li>
+        <li>Acesse <a href="https://script.google.com/" target="_blank" rel="noreferrer" style="color:var(--gold,#e4be73)">script.google.com</a> e clique em <b>Novo projeto</b>.</li>
+        <li>Apague tudo que vier no editor, cole o conteúdo do <code>Codigo.gs</code> e salve (<code>Ctrl+S</code>).</li>
+        <li>No menu ao lado de <i>Depuração</i>, escolha <b><code>autorizar</code></b> e clique em <b>▶ Executar</b> → <b>Revisar permissões</b> → sua conta → <b>Avançado</b> → <b>Acessar… (não seguro)</b> → <b>Permitir</b>.</li>
+        <li>Clique em <b>Implantar</b> → <b>Nova implantação</b> → tipo <b>App da Web</b> (⚙) → em <i>Quem pode acessar</i>, selecione <b>Qualquer pessoa</b> → <b>Implantar</b>.</li>
+        <li>Copie a <b>URL do App da Web</b> (termina em <code>/exec</code>) e cole no campo do aplicativo.</li>
+      </ol>
+      <div class="mact" style="justify-content:space-between">
+        <button type="button" class="btn sm" id="gh-dl">⬇ Baixar Codigo.gs</button>
+        <button type="button" class="btn primary" id="gh-ok">Entendi</button>
+      </div>
+    </div>`;
+    document.body.appendChild(m);
+    $("#gh-c", m).onclick = $("#gh-ok", m).onclick = () => m.remove();
+    $("#gh-dl", m).onclick = () => ACT["gas-dl-script"]();
+  },
   "gas-dl-script": () => {
     const code = `function fetchIllusiaPeriod_(period, query, month) {
   var perPage = period === "today" ? 20 : 50;
