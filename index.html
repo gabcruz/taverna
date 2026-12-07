@@ -817,7 +817,7 @@ function atualizarShimejis() {
   if (!state) return;
   const want = { ana: !!state.settings.shimAna, gato: !!state.settings.shimGato };
   for (const k of ["ana", "gato"]) {
-    const rawSz = k === "ana" ? (state.settings.shimAnaSize || 64) : (state.settings.shimGatoSize || 64);
+    const rawSz = k === "ana" ? (state.settings.shimAnaSize || 169) : (state.settings.shimGatoSize || 76);
     const sz = window.innerWidth <= 768 ? Math.max(36, Math.round(rawSz * 0.65)) : rawSz;
     const existing = $(`#shim-${k}`);
     if (want[k] && !existing) {
@@ -987,7 +987,7 @@ const DEFAULT_GAS_URL = "";
 function novoEstado() {
   return {
     versao: 1, obra: { nome: "Minha Taverna", criado: Date.now() }, cats: null,
-    settings: { metaDiaria: 500, capsPorSemana: 3, sprintMin: 25, musVol: 0.7, ambVol: 0.5, gasUrl: DEFAULT_GAS_URL },
+    settings: { metaDiaria: 500, capsPorSemana: 3, sprintMin: 25, musVol: 0.7, ambVol: 0.5, shimAnaSize: 169, shimGatoSize: 76, gasUrl: DEFAULT_GAS_URL },
     projetos: {}, projetoAtual: null, manual: {}, sprints: {},
     fichas: [], grupos: [], rascunhos: [], rascAtual: null, escritaApp: {}, copias: [],
     mapas: [], pins: {}, musicas: [], sugestoes: [], ignorados: []
@@ -3012,7 +3012,7 @@ function abrirModalGerarLinkLeitura(allVols, preIds = new Set(), focusVolId = ""
           </div>`).join("") : `<p class="faint">Nenhum link de leitura gerado ainda.</p>`}
         </div>
       ` : `
-        <p class="muted" style="margin:0 0 10px;font-size:13px">Escolha os volumes e capítulos para incluir (sem login, com capa, sons ambientes e Shimejis ${state.settings.shimAnaSize || 64}px / ${state.settings.shimGatoSize || 64}px).</p>
+        <p class="muted" style="margin:0 0 10px;font-size:13px">Escolha os volumes e capítulos para incluir (sem login, com capa, sons ambientes e Shimejis ${state.settings.shimAnaSize || 169}px / ${state.settings.shimGatoSize || 76}px).</p>
         <label class="f">Nome do link (opcional — para saber para quem enviou)</label>
         <input type="text" id="gl-nome" placeholder="Ex.: Beta – Maria, Revisão Cap. 1–10…">
         <div id="gl-vols" style="overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;margin:8px 0 10px;padding-right:4px"></div>
@@ -3099,8 +3099,8 @@ function abrirModalGerarLinkLeitura(allVols, preIds = new Set(), focusVolId = ""
               v: vol.nome || "Leitura",
               obra: nomeObra() || "A Eternidade de Ana",
               capa: capaVal,
-              sa: state.settings.shimAnaSize || 64,
-              sg: state.settings.shimGatoSize || 64,
+              sa: state.settings.shimAnaSize || 169,
+              sg: state.settings.shimGatoSize || 76,
               c: newCaps,
               vols: [{ id: vol.id, v: vol.nome || "Leitura", capa: capaVal, c: newCaps }]
             };
@@ -3275,8 +3275,8 @@ function abrirModalGerarLinkLeitura(allVols, preIds = new Set(), focusVolId = ""
         v: selVols.length === 1 ? firstVol.v : (nomeObra() || "Biblioteca"),
         obra: nomeObra() || "A Eternidade de Ana",
         capa: selVols.length === 1 ? firstVol.capa : "",
-        sa: state.settings.shimAnaSize || 64,
-        sg: state.settings.shimGatoSize || 64,
+        sa: state.settings.shimAnaSize || 169,
+        sg: state.settings.shimGatoSize || 76,
         c: firstVol.c,
         vols: selVols
       };
@@ -6421,8 +6421,8 @@ function refreshLista() { const keep = { s: MAPA.s, x: MAPA.x, y: MAPA.y }; rend
 
 /* ================= AJUSTES ================= */
 function vAjustes() {
-  const szAna = state.settings.shimAnaSize || 64;
-  const szGato = state.settings.shimGatoSize || 64;
+  const szAna = state.settings.shimAnaSize || 169;
+  const szGato = state.settings.shimGatoSize || 76;
   return `<header class="top"><div><div class="eyebrow">Seus dados</div><h1>Ajustes</h1></div></header>
   <section class="panel" style="margin-bottom:16px"><h3>Sua obra e Taverna</h3>
     <div class="row" style="gap:10px;flex-wrap:wrap">
@@ -7457,8 +7457,8 @@ const ACT = {
             const manifestObj = {
               v: vol.nome || "Leitura",
               capa: capaVal,
-              sa: state.settings.shimAnaSize || 64,
-              sg: state.settings.shimGatoSize || 64,
+              sa: state.settings.shimAnaSize || 169,
+              sg: state.settings.shimGatoSize || 76,
               c: newCaps,
               vols: [{ id: vol.id, v: vol.nome || "Leitura", capa: capaVal, c: newCaps }]
             };
