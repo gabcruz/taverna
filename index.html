@@ -2468,7 +2468,7 @@ async function sincronizarDrive() {
 }
 
 setInterval(() => {
-  if (DRIVE_TOKEN && getAuthEmail()) sincronizarDrive();
+  if (DRIVE_TOKEN && getAuthEmail() && !$("#onboard-screen")) sincronizarDrive();
 }, 120000);
 
 async function uploadAnexoDrive(vol, file, subName, baseFolder = "Anexos") {
@@ -2713,6 +2713,12 @@ function desenharOnboardingTaverna() {
       $("#ob-b2", el).onclick = () => { fase = "passo1"; renderPhase(); };
       $("#ob-glogin", el).onclick = async () => {
         const stEl = $("#ob-st2", el);
+        const btnLogin = $("#ob-glogin", el);
+        const btnNext = $("#ob-n2", el);
+        const btnBack = $("#ob-b2", el);
+        if (btnLogin) btnLogin.disabled = true;
+        if (btnNext) btnNext.disabled = true;
+        if (btnBack) btnBack.disabled = true;
         try {
           stEl.style.color = "var(--muted)";
           stEl.textContent = "Abrindo login do Google…";
@@ -2735,7 +2741,7 @@ function desenharOnboardingTaverna() {
           localStorage.setItem("atelie_auth_email", norm);
           state.settings.allowedEmails = [...new Set([...(state.settings.allowedEmails || []), norm])];
 
-          stEl.textContent = "Preparando pasta no Google Drive…";
+          stEl.textContent = "⏳ Criando pastas no Google Drive…";
           const rawFid = ($("#ob-fid", el)?.value || "").trim();
           const fm = rawFid.match(/folders\/([a-zA-Z0-9_-]+)/);
           let fid = (fm ? fm[1] : rawFid) || getDriveRootFolderId();
@@ -2749,6 +2755,8 @@ function desenharOnboardingTaverna() {
           driveOk = true;
           renderPhase();
         } catch (err) {
+          if (btnLogin) btnLogin.disabled = false;
+          if (btnBack) btnBack.disabled = false;
           stEl.style.color = "#f87171";
           stEl.textContent = (err && err.message) || "Erro ao conectar ao Google Drive.";
         }
@@ -2808,6 +2816,7 @@ function desenharOnboardingTaverna() {
 
 let LOGIN_ANIM_TM = null;
 function desenharLogin() {
+  if ($("#onboard-screen")) return true;
   if (state?.settings?.forceOnboarding || (!state?.settings?.onboardingDone && (!getGoogleClientId() || !getDriveRootFolderId()))) {
     return desenharOnboardingTaverna();
   }
