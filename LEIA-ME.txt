@@ -1,0 +1,61 @@
+﻿ATELIÊ
+Um lugar para escrever, acompanhar o seu ritmo e guardar tudo sobre o mundo da sua história.
+Funciona sem internet, sem conta e sem IA paga. Nada sai do seu computador.
+
+
+COMO INSTALAR (Windows)
+
+1. Clique com o botão direito no arquivo "Ateliê.zip" e escolha "Extrair tudo...".
+   Extraia para uma pasta fixa, por exemplo Documentos. (Não rode nada direto de dentro do .zip.)
+
+2. Abra a pasta "Atelie" que foi extraída e dê dois cliques em "Instalar Atelie.cmd".
+   Se o Windows avisar que o arquivo veio da internet, clique em "Mais informações" e depois
+   em "Executar assim mesmo". O instalador só cria dois atalhos. Se quiser conferir o que ele faz,
+   abra o arquivo "instalar.ps1" no Bloco de Notas.
+
+3. Pronto. O atalho "Ateliê" aparece na Área de Trabalho e no menu Iniciar. Ele abre o app numa
+   janela própria do Microsoft Edge (que já vem no Windows) ou do Google Chrome.
+
+
+PRIMEIRA VEZ
+
+Na primeira abertura, um assistente pergunta:
+  - o nome da sua obra;
+  - o tipo de história (fantasia, ficção científica, romance, mistério ou em branco), que define
+    as categorias iniciais das fichas. Depois dá para renomear, criar e apagar categorias e campos
+    em Mundo > Categorias;
+  - o arquivo .docx onde está o seu livro (se já tiver). O Ateliê lê o texto, conta palavras e
+    capítulos e procura os nomes que se repetem (personagens, lugares, grupos) para sugerir fichas.
+    Você escolhe quais viram ficha. O arquivo só é lido, nada é alterado;
+  - se você publica em capítulos e em que dias da semana;
+  - uma pasta para o backup automático.
+
+
+IMPORTANTE
+
+- Não mova nem apague a pasta do app depois de instalar (o atalho aponta para ela).
+  Se mover, rode o instalador de novo.
+- Seus dados ficam guardados dentro do navegador deste computador. Limpar os dados de navegação
+  do Edge/Chrome ("cookies e outros dados de sites") apaga o conteúdo do app. Por isso:
+  ligue o BACKUP AUTOMÁTICO (no assistente ou em Ajustes) escolhendo uma pasta no OneDrive,
+  Google Drive ou Dropbox. O app salva uma cópia sozinho todo dia.
+- Para levar para outro computador: Ajustes > Exportar backup. No outro computador, instale o
+  Ateliê e use Ajustes > Importar backup.
+
+
+SOBRE O MANUSCRITO (.docx)
+
+- O Ateliê reconhece os capítulos pelos estilos "Título 1", "Título 2" ou "Título 3" do Word.
+  Se o seu livro não usa esses estilos, ele procura linhas como "Capítulo 1", "Cap. 2",
+  "Chapter 3", "Prólogo" ou "Epílogo".
+- Clique em "Atualizar com o manuscrito" (no Painel) sempre que escrever no Word. O app conta as
+  palavras novas do dia.
+- Na aba Escrever você pode escrever o capítulo dentro do app e enviar para o .docx.
+  Antes de enviar, FECHE o arquivo no Word. O app guarda uma cópia do arquivo antes de gravar e
+  dá para desfazer o envio em Ajustes > Cópias do manuscrito.
+
+
+DESINSTALAR
+
+Apague o atalho "Ateliê" da Área de Trabalho e do menu Iniciar e apague a pasta do app.
+Antes, se quiser guardar seu conteúdo, use Ajustes > Exportar backup.
