@@ -983,10 +983,10 @@ function fichaParaOpcao(nome) {
   return f ? f.id : null;
 }
 
-const DEFAULT_GAS_URL = "";
+const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbyUnr2fubk_ZoDc311emWsnOpcRojxvmIxUXzHUm410yTp0swlpV07dUFH4e3Kgvf3K/exec";
 function novoEstado() {
   return {
-    versao: 1, obra: { nome: "Minha Taverna", criado: Date.now() }, cats: null,
+    versao: 1, obra: { nome: "A Eternidade de Ana", criado: Date.now() }, cats: null,
     settings: { metaDiaria: 500, capsPorSemana: 3, sprintMin: 25, musVol: 0.7, ambVol: 0.5, shimAnaSize: 169, shimGatoSize: 76, gasUrl: DEFAULT_GAS_URL },
     projetos: {}, projetoAtual: null, manual: {}, sprints: {},
     fichas: [], grupos: [], rascunhos: [], rascAtual: null, escritaApp: {}, copias: [],
@@ -1214,9 +1214,9 @@ function reserva() {
 }
 
 /* ================= navegação ================= */
-const ATELIE_DRIVE_FOLDER_ID = "";
-const ATELIE_DRIVE_FOLDER = "";
-const ATELIE_GOOGLE_CLIENT_ID = "";
+const ATELIE_DRIVE_FOLDER_ID = "1jsw43oEoZXjZG8EBvMFl3D0eT_2wj5jM";
+const ATELIE_DRIVE_FOLDER = "https://drive.google.com/drive/folders/" + ATELIE_DRIVE_FOLDER_ID;
+const ATELIE_GOOGLE_CLIENT_ID = "419778000086-qr5stgsef7m3oonk04vvjmf11f2beula.apps.googleusercontent.com";
 function getDriveRootFolderId() {
   const raw = (state?.settings?.driveFolderId || ATELIE_DRIVE_FOLDER_ID || "").trim();
   const m = raw.match(/folders\/([a-zA-Z0-9_-]+)/);
@@ -1290,7 +1290,7 @@ async function spotifyLoadPlaylists() {
   } catch {}
 }
 spotifyHandleCallback();
-const DEFAULT_ALLOWED_EMAIL = "";
+const DEFAULT_ALLOWED_EMAIL = "natalya.sazevedo@gmail.com";
 
 let DRIVE_TOKEN = "";
 function loadGisScript() {
@@ -2575,8 +2575,8 @@ async function uploadAnexoDrive(vol, file, subName, baseFolder = "Anexos") {
 
 function getAllowedEmails() {
   if (!state.settings) state.settings = {};
-  if (!Array.isArray(state.settings.allowedEmails)) {
-    state.settings.allowedEmails = [];
+  if (!Array.isArray(state.settings.allowedEmails) || !state.settings.allowedEmails.length) {
+    state.settings.allowedEmails = ["natalya.sazevedo@gmail.com", "gabrielljhou@gmail.com"];
   }
   return state.settings.allowedEmails.map(e => String(e || "").trim().toLowerCase()).filter(Boolean);
 }
@@ -4458,11 +4458,14 @@ let ILLUSIA_DATA = (() => {
 })();
 let ILLUSIA_EXP = {};
 function illusiaQuery() {
-  return (state.settings.illusiaQuery || nomeObra() || "").trim();
+  return (state.settings.illusiaQuery || "A Eternidade de Ana").trim() || "A Eternidade de Ana";
 }
 function getNovelLinks() {
-  if (!Array.isArray(state.settings.novelLinks)) {
-    state.settings.novelLinks = [];
+  if (!Array.isArray(state.settings.novelLinks) || !state.settings.novelLinks.length) {
+    state.settings.novelLinks = [
+      { id: "nl_illusia", nome: "Illusia", url: "https://illusia.com.br/story/a-eternidade-de-ana/" },
+      { id: "nl_royalroad", nome: "Royal Road", url: "https://www.royalroad.com/fiction/91110/a-eternidade-de-ana-portugues-brasil" }
+    ];
   }
   return state.settings.novelLinks;
 }
