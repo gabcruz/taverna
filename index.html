@@ -1582,7 +1582,7 @@ function abrirPreAnaliseDivisaoModal(vol, cuts, xml) {
     m.innerHTML = `<div class="mbox" style="max-width:780px;width:94vw;max-height:86vh;display:flex;flex-direction:column;gap:12px">
       <div>
         <h3 style="margin:0 0 4px">✂️ Pré-análise da divisão — ${esc(vol.nome || "Volume")}</h3>
-        <p class="muted" style="margin:0;font-size:13px">Revise onde cada capítulo será cortado. Você pode editar o título, desmarcar capítulos para excluir ou juntar um corte com o anterior. A formatação original (fonte, recuo e imagens) será preservada 100%.</p>
+        <p class="muted" style="margin:0;font-size:13px">Revise onde cada capítulo será cortado. Você pode editar o título, desmarcar capítulos para excluir ou juntar um corte com o anterior. A divisão usa a formatação e as imagens do DOCX original.</p>
       </div>
       <div id="pre-cuts-list" style="overflow-y:auto;flex:1;display:flex;flex-direction:column;gap:8px;padding-right:4px"></div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding-top:12px;flex-wrap:wrap">
@@ -1672,6 +1672,42 @@ function abrirPreAnaliseDivisaoModal(vol, cuts, xml) {
   });
 }
 
+async function lerErroDriveResposta(res, contexto) {
+  let data = null;
+  try { data = await res.json(); } catch (_) {}
+  const detalhe = data?.error?.message || res.statusText || "Resposta sem detalhes";
+  if (res.status === 401) DRIVE_TOKEN = "";
+  const erro = new Error(`${contexto} (HTTP ${res.status}): ${detalhe}${res.status === 401 ? " Reconecte ao Google Drive e tente novamente." : ""}`);
+  erro.driveReasons = (data?.error?.errors || []).map(e => e.reason);
+  return erro;
+}
+
+/* Upload resumable aceita capítulos grandes e separa os metadados do binário.
+   Não repetir automaticamente uma criação cujo resultado ficou desconhecido. */
+async function criarCapituloDrive(blob, titulo, pastaId, token) {
+  if (typeof pastaId !== "string" || !pastaId.trim()) throw new Error("Não foi possível confirmar a pasta de capítulos no Drive. Nenhum arquivo será enviado sem destino.");
+  const meta = { name: titulo.slice(0, 120), parents: [pastaId], mimeType: "application/vnd.google-apps.document" };
+  const inicio = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,webViewLink&supportsAllDrives=true", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": blob.type, "X-Upload-Content-Length": String(blob.size) },
+    body: JSON.stringify(meta)
+  });
+  if (!inicio.ok) throw await lerErroDriveResposta(inicio, `Não foi possível iniciar o envio de “${titulo}”`);
+  const local = inicio.headers.get("Location");
+  if (!local || !/^https:\/\/(?:www|content)\.googleapis\.com\//i.test(local)) throw new Error("O Drive não forneceu uma sessão de upload válida. Nenhum capítulo foi confirmado.");
+  let envio;
+  try {
+    envio = await fetch(local, { method: "PUT", headers: { Authorization: "Bearer " + token, "Content-Type": blob.type }, body: blob });
+  } catch (_) {
+    throw new Error(`A conexão caiu durante o envio de “${titulo}”. Verifique a pasta de capítulos no Drive antes de tentar novamente; a criação não pôde ser confirmada.`);
+  }
+  if (!envio.ok) throw await lerErroDriveResposta(envio, `Não foi possível criar “${titulo}”`);
+  let created;
+  try { created = await envio.json(); } catch (_) {}
+  if (!created?.id) throw new Error(`O Drive não confirmou o ID de “${titulo}”. Verifique a pasta de capítulos antes de tentar novamente.`);
+  return created;
+}
+
 function pedirDocxLocalGrande(nome, prog) {
   return new Promise((resolve) => {
     if (prog) prog.style.display = "none";
@@ -1680,7 +1716,7 @@ function pedirDocxLocalGrande(nome, prog) {
     m.dataset.locked = "1";
     m.innerHTML = `<div class="mbox" style="max-width:520px">
       <h3 style="margin:0 0 8px">Arquivo grande demais para exportar</h3>
-      <p class="muted" style="margin:0 0 10px;font-size:13.5px;line-height:1.55">O Google Drive não exporta documentos acima de <b>10 MB</b> (“${esc(nome)}”), então não dá para cortar mantendo a formatação por aqui. Faça assim:</p>
+      <p class="muted" style="margin:0 0 10px;font-size:13.5px;line-height:1.55">A exportação de “${esc(nome)}” ultrapassou o limite de <b>10 MB</b> da API do Google Drive. Para dividir usando o DOCX baixado por você, faça assim:</p>
       <ol style="margin:0 0 14px;padding-left:20px;font-size:13px;line-height:1.65">
         <li>Abra o documento no Google Docs.</li>
         <li><b>Arquivo → Fazer download → Microsoft Word (.docx)</b>.</li>
@@ -1706,6 +1742,7 @@ function pedirDocxLocalGrande(nome, prog) {
 }
 
 async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
+  let criadosNestaImportacao = 0;
   let modo = forceSplit ? "split" : null;
   const acao = forceSplit ? "keep" : await perguntarMoverDrive(vol.nome || "Volume");
   if (acao === "cancel") return;
@@ -1725,6 +1762,7 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
 
     setSt("Lendo metadados no Drive…", 10);
     const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${id}?fields=id,name,mimeType,webViewLink`, { headers: { Authorization: "Bearer " + token } });
+    if (!metaRes.ok) throw await lerErroDriveResposta(metaRes, "Não foi possível ler o arquivo no Drive");
     const meta = await metaRes.json();
     const isFolder = meta.mimeType === "application/vnd.google-apps.folder";
     vol.capitulos = vol.capitulos || [];
@@ -1801,6 +1839,8 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
       if (expDocx.ok) {
         docxBytes = new Uint8Array(await expDocx.blob().then(b => b.arrayBuffer()));
       } else {
+        const erroExportacao = await lerErroDriveResposta(expDocx, isDocx ? "Não foi possível baixar o DOCX" : "Não foi possível exportar o documento");
+        if (isDocx || !erroExportacao.driveReasons.includes("exportSizeLimitExceeded")) throw erroExportacao;
         const escolha = await pedirDocxLocalGrande(meta.name || curTitle, prog);
         if (escolha === null) { prog.remove(); return; }
         if (escolha !== "texto") {
@@ -1830,25 +1870,18 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
           setSt(`Criando capítulo ${i + 1} de ${aprovados.length} no Drive: ${ch.titulo.slice(0, 40)}…`, Math.round(((i + 1) / aprovados.length) * 100));
           const chapterXml = xmlHead + limparQuebraInicialXml(xml.slice(ch.ini, ch.fim)) + xmlTail;
           const docxBlob = await montarZip(ents, { "word/document.xml": enc.encode(chapterXml) });
-          const cMeta = { name: ch.titulo.slice(0, 120), parents: [capsFolderId], mimeType: "application/vnd.google-apps.document" };
-          const form = new FormData();
-          form.append("metadata", new Blob([JSON.stringify(cMeta)], { type: "application/json" }));
-          form.append("file", docxBlob);
-          const up = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink", {
-            method: "POST", headers: { Authorization: "Bearer " + token }, body: form
-          });
-          if (up.ok) {
-            const created = await up.json();
+          const created = await criarCapituloDrive(docxBlob, ch.titulo, capsFolderId, token);
             vol.capitulos.push({
               driveId: created.id,
               url: created.webViewLink || ("https://docs.google.com/document/d/" + created.id + "/edit"),
               titulo: ch.titulo.slice(0, 120),
               palavras: ch.palavras
             });
-          }
+          criadosNestaImportacao++;
+          save(); // Preserve cada ID confirmado, mesmo se um capítulo posterior falhar.
         }
         prog.remove(); save(); render();
-        toast(`${aprovados.length} capítulo(s) criado(s) no Google Drive com formatação preservada!`);
+        toast(`${criadosNestaImportacao} capítulo(s) criado(s) e confirmado(s) no Google Drive!`);
         return;
       }
 
@@ -2087,29 +2120,24 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
         const pal = ch.texto.trim() ? ch.texto.trim().split(/\s+/).length : 0;
         const styleTag = headCss || `<style>body{font-family:Georgia,'Times New Roman',serif;font-size:12pt;line-height:1.5}p{margin:0 0 10pt}</style>`;
         const docHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${styleTag}</head><body>${ch.hasHeading ? "" : `<h1>${esc(ch.titulo)}</h1>`}${ch.html}</body></html>`;
-        const cMeta = { name: ch.titulo.slice(0, 120), parents: [capsFolderId], mimeType: "application/vnd.google-apps.document" };
-        const form = new FormData();
-        form.append("metadata", new Blob([JSON.stringify(cMeta)], { type: "application/json" }));
-        form.append("file", new Blob([docHtml], { type: "text/html" }));
-        const up = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink", {
-          method: "POST", headers: { Authorization: "Bearer " + token }, body: form
-        });
-        if (up.ok) {
-          const created = await up.json();
+        const created = await criarCapituloDrive(new Blob([docHtml], { type: "text/html" }), ch.titulo, capsFolderId, token);
           vol.capitulos.push({
             driveId: created.id,
             url: created.webViewLink || ("https://docs.google.com/document/d/" + created.id + "/edit"),
             titulo: ch.titulo.slice(0, 120),
             palavras: pal
           });
-        }
+        criadosNestaImportacao++;
+        save();
       }
       prog.remove(); save(); render();
-      toast(`${aprovadosFb.length} capítulo(s) criado(s) no Google Drive!`);
+      toast(`${criadosNestaImportacao} capítulo(s) criado(s) e confirmado(s) no Google Drive!`);
     }
   } catch (err) {
     prog.remove();
-    toast((err && err.message) || "Erro ao ler do Drive.", true);
+    render();
+    const parcial = criadosNestaImportacao ? `${criadosNestaImportacao} capítulo(s) já criado(s) e registrado(s) no app. A divisão parou: ` : "Nenhum capítulo confirmado nesta divisão. ";
+    toast(parcial + ((err && err.message) || "Erro ao ler do Drive."), true);
   }
 }
 
