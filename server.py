@@ -25,8 +25,8 @@ PERIOD_MAP = {
 def fetch_illusia_ranking(period="today", query="A Eternidade de Ana"):
     period = PERIOD_MAP.get(period, "today")
     month = datetime.now().strftime("%Y-%m")
-    url = f"https://illusia.com.br/rankings/?type=originals&per_page=20&period={period}&month={month}"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    url = f"https://illusia.com.br/rankings/?type=originals&per_page=20&period={period}&month={month}&_={int(datetime.now().timestamp() * 1000)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache", "Pragma": "no-cache"})
     with urllib.request.urlopen(req, timeout=15) as resp:
         html = resp.read().decode("utf-8", "ignore")
 

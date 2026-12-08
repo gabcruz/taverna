@@ -4453,14 +4453,14 @@ async function carregarRankingIllusia(force = false) {
   try {
     let data = null;
     try {
-      const res = await fetch(`/api/illusia-ranking?period=all3&q=${encodeURIComponent(q)}`);
+      const res = await fetch(`/api/illusia-ranking?period=all3&q=${encodeURIComponent(q)}&_=${Date.now()}`, { cache: "no-store" });
       if (res.ok) data = await res.json();
     } catch {}
     if (!data) {
       const gasUrl = (state.settings.gasUrl || DEFAULT_GAS_URL || "").trim();
       if (!gasUrl) throw new Error("Configure o Apps Script em Ajustes para ver o ranking online.");
       const sep = gasUrl.includes("?") ? "&" : "?";
-      const resGas = await fetch(`${gasUrl}${sep}action=illusia&q=${encodeURIComponent(q)}`);
+      const resGas = await fetch(`${gasUrl}${sep}action=illusia&q=${encodeURIComponent(q)}&_=${Date.now()}`, { cache: "no-store" });
       if (!resGas.ok) throw new Error("HTTP " + resGas.status);
       data = await resGas.json();
     }
@@ -7780,7 +7780,7 @@ const ACT = {
   "gas-dl-script": () => {
     const code = `function fetchIllusiaPeriod_(period, query, month) {
   var perPage = period === "today" ? 20 : 50;
-  var url = "https://illusia.com.br/rankings/?type=originals&per_page=" + perPage + "&period=" + period + "&month=" + month;
+  var url = "https://illusia.com.br/rankings/?type=originals&per_page=" + perPage + "&period=" + period + "&month=" + month + "&_=" + new Date().getTime();
   var html = UrlFetchApp.fetch(url, {
     muteHttpExceptions: true,
     headers: { "User-Agent": "Mozilla/5.0" }
@@ -8188,7 +8188,7 @@ function autorizar() {
   "gas-dl-script": () => {
     const code = `function fetchIllusiaPeriod_(period, query, month) {
   var perPage = period === "today" ? 20 : 50;
-  var url = "https://illusia.com.br/rankings/?type=originals&per_page=" + perPage + "&period=" + period + "&month=" + month;
+  var url = "https://illusia.com.br/rankings/?type=originals&per_page=" + perPage + "&period=" + period + "&month=" + month + "&_=" + new Date().getTime();
   var html = UrlFetchApp.fetch(url, {
     muteHttpExceptions: true,
     headers: { "User-Agent": "Mozilla/5.0" }
