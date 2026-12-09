@@ -346,7 +346,7 @@ body.reader-mode .side,body.reader-mode .tog-side,body.reader-mode .tog-split,bo
 body.reader-mode .player{grid-column:1!important}
 body.reader-mode #main{padding:10px 16px 14px!important}
 body.reader-mode .wrap{max-width:100%!important;width:100%!important}
-body.auth-lock .side,body.auth-lock .player,body.auth-lock .tog-side,body.auth-lock .tog-split,body.auth-lock .tog-player{display:none!important}
+body.auth-lock .side,body.auth-lock .player,body.auth-lock .tog-side,body.auth-lock .tog-split,body.auth-lock .tog-player,body.auth-lock .shimeji{display:none!important}
 body.auth-lock{grid-template-columns:1fr!important;grid-template-rows:1fr!important}
 .rd-frame-box{height:calc(100vh - 126px);height:calc(100dvh - 126px);border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fff}
 @media (max-width:768px){
@@ -556,7 +556,7 @@ const DB = {
   del(s, k) { return this.req(s, "readwrite", o => o.delete(k)); }
 };
 
-let state = null, saveT = null;
+let state = null, saveT = null, DRIVE_RESTORE_REQUIRED = false;
 function save() { if (state) state._updatedAt = Date.now(); BK.sujo = true; clearTimeout(saveT); saveT = setTimeout(() => DB.set("kv", "state", state).catch(e => toast("Erro ao salvar: " + e.message, true)), 250); }
 
 /* ================= backup automático (numa pasta escolhida, ex.: OneDrive) ================= */
@@ -994,6 +994,16 @@ function novoEstado() {
   };
 }
 
+function estadoTemConteudoDeTrabalho(s) {
+  return !!((s?.volumes || []).length || (s?.fichas || []).length || (s?.grupos || []).length ||
+    (s?.rascunhos || []).length || (s?.copias || []).length || (s?.mapas || []).length ||
+    (s?.diario || []).length || (s?.musicas || []).length || (s?.sugestoes || []).length ||
+    (s?.ignorados || []).length || Object.keys(s?.projetos || {}).length ||
+    Object.keys(s?.manual || {}).length || Object.keys(s?.sprints || {}).length ||
+    Object.keys(s?.pins || {}).length || Object.keys(s?.publicados || {}).length ||
+    (s?.settings?.readerLinks || []).length || (s?.settings?.novelLinks || []).length);
+}
+
 /* ================= leitura do .docx ================= */
 /* ZIP: leitura das entradas (sem bibliotecas) */
 function abrirZip(buf) {
@@ -1060,6 +1070,80 @@ async function lerDocx(file) {
   const ents = abrirZip(new Uint8Array(await file.arrayBuffer()));
   const e = ents.find(x => x.nome === "word/document.xml"); if (!e) throw new Error("não encontrei o texto dentro do arquivo");
   return new TextDecoder("utf-8").decode(await lerEntrada(e));
+}
+function baseDirDoRels(relsNome) {
+  const parte = relsNome.replace(/\/_rels\/([^/]+)\.rels$/, "/$1").replace(/^_rels\/([^/]+)\.rels$/, "$1");
+  const i = parte.lastIndexOf("/");
+  return i >= 0 ? parte.slice(0, i + 1) : "";
+}
+function resolverAlvoZip(base, target) {
+  let t = target.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/\\/g, "/");
+  if (/^[a-z][a-z0-9+.-]*:/i.test(t)) return null;
+  if (t.startsWith("/")) t = t.slice(1);
+  else t = base + t;
+  const out = [];
+  for (const p of t.split("/")) {
+    if (!p || p === ".") continue;
+    if (p === "..") out.pop();
+    else out.push(p);
+  }
+  try { return out.map(decodeURIComponent).join("/"); } catch (_) { return out.join("/"); }
+}
+/* Cada capítulo fica só com as mídias que o trecho cita. Sem isso o DOCX de um
+   prólogo continua com todas as imagens do livro e o Drive recusa a conversão. */
+async function docxDoCapitulo(ents, chapterXml) {
+  const enc = new TextEncoder();
+  const dec = new TextDecoder("utf-8");
+  const norm = n => n.replace(/\\/g, "/").replace(/^\//, "");
+  const novos = { "word/document.xml": enc.encode(chapterXml) };
+  const relsNome = "word/_rels/document.xml.rels";
+  const relsEnt = ents.find(e => e.nome === relsNome);
+  let relsXml = relsEnt ? dec.decode(await lerEntrada(relsEnt)) : "";
+  if (relsXml) {
+    const usados = new Set();
+    const rxId = /\br:(?:embed|id|link)="([^"]+)"/g;
+    let m;
+    while ((m = rxId.exec(chapterXml))) usados.add(m[1]);
+    relsXml = relsXml.replace(/<Relationship\b[^>]*\/>/g, tag => {
+      const id = (tag.match(/\bId="([^"]+)"/) || [])[1];
+      const target = (tag.match(/\bTarget="([^"]+)"/) || [])[1] || "";
+      const type = (tag.match(/\bType="([^"]+)"/) || [])[1] || "";
+      const alvo = target.replace(/\\/g, "/");
+      const ehPesado = /(?:^|\/)(?:media|embeddings)\//i.test(alvo) || /\/(?:image|oleObject)$/i.test(type);
+      if (ehPesado && !usados.has(id)) return "";
+      return tag;
+    });
+    novos[relsNome] = enc.encode(relsXml);
+  }
+  const citados = new Set();
+  for (const e of ents) {
+    if (!norm(e.nome).endsWith(".rels")) continue;
+    const xml = e.nome === relsNome ? relsXml : dec.decode(await lerEntrada(e));
+    if (!xml) continue;
+    const base = baseDirDoRels(norm(e.nome));
+    const rxT = /\bTarget="([^"]+)"/g;
+    let m;
+    while ((m = rxT.exec(xml))) {
+      const full = resolverAlvoZip(base, m[1]);
+      if (full) citados.add(norm(full));
+    }
+  }
+  const remover = new Set();
+  for (const e of ents) {
+    const nome = norm(e.nome);
+    if (/^word\/(?:media|embeddings)\//i.test(nome) && !citados.has(nome)) remover.add(e.nome);
+  }
+  const ctEnt = ents.find(e => e.nome === "[Content_Types].xml");
+  if (ctEnt && remover.size) {
+    const ct = dec.decode(await lerEntrada(ctEnt));
+    const ct2 = ct.replace(/<Override\b[^>]*\/>/g, tag => {
+      const part = (tag.match(/\bPartName="([^"]+)"/) || [])[1] || "";
+      const nome = norm(resolverAlvoZip("", part) || part);
+      return remover.has(nome) || [...remover].some(r => norm(r) === nome) ? "" : tag;
+    });
+    if (ct2 !== ct) novos["[Content_Types].xml"] = enc.encode(ct2);
+  }
+  return montarZip(ents.filter(e => !remover.has(e.nome)), novos);
 }
 
 /* ---- escrever um capítulo novo dentro do document.xml ---- */
@@ -1224,6 +1308,14 @@ function getDriveRootFolderId() {
 }
 function getGoogleClientId() {
   return (state?.settings?.googleClientId || ATELIE_GOOGLE_CLIENT_ID || "").trim();
+}
+function urlGoogleContaApp(rawUrl) {
+  if (!rawUrl || !getAuthEmail()) return rawUrl || "";
+  try {
+    const url = new URL(rawUrl);
+    if (url.hostname === "docs.google.com" || url.hostname === "drive.google.com") url.searchParams.set("authuser", getAuthEmail());
+    return url.href;
+  } catch { return rawUrl; }
 }
 const SPOTIFY_CLIENT_ID = "503ed7bda7c140e5a81760d34eda778d";
 const SPOTIFY_REDIRECT_URI = "https://ana-atelie.netlify.app/";
@@ -1397,6 +1489,7 @@ function extractDriveId(urlOrId) {
   const s = String(urlOrId || "").trim();
   const m1 = s.match(/\/folders\/([a-zA-Z0-9_-]+)/); if (m1) return { id: m1[1], isFolder: true };
   const m2 = s.match(/\/d\/([a-zA-Z0-9_-]+)/); if (m2) return { id: m2[1], isFolder: false };
+  const m3 = s.match(/[?&]id=([a-zA-Z0-9_-]+)/); if (m3) return { id: m3[1], isFolder: false };
   if (/^[a-zA-Z0-9_-]{15,}$/.test(s)) return { id: s, isFolder: false };
   return null;
 }
@@ -1507,14 +1600,65 @@ function resumirTrechoXml(sliceXml) {
   return { palavras, startSnippet, endSnippet };
 }
 
+function normalizarParaOrdem(s) {
+  return String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+}
+/* "Capítulo 12 — X", "Cap. 3" e "12Título" (título quebrado em duas linhas) valem 12, 3 e 12 */
+function numeroDoTitulo(s) {
+  const m = normalizarParaOrdem(s).match(/^(?:cap(?:itulo)?|chapter)?\s*(\d{1,4})(?=\s|$|\p{L})/u);
+  return m ? Number(m[1]) : null;
+}
+/* títulos reconhecidos num documento exportado como texto puro (plano B) */
+function titulosDoTextoPlano(texto) {
+  const out = [];
+  for (const linha of String(texto || "").split(/\r?\n/)) {
+    const t = linha.trim();
+    if (!t) continue;
+    if ((/^(cap[ií]tulo|cap\.?|pr[óo]logo|ep[íi]logo|interl[úu]dio)\b/i.test(t) && t.length < 90) ||
+        (/^\d{1,3}(\s*[-–—.:]\s*.+)?$/.test(t) && t.length < 70)) out.push(t);
+  }
+  return out;
+}
+/* Casa cada capítulo com sua posição no arquivo completo: título exato, depois
+   um contendo o outro e, por fim, o mesmo número de capítulo. Os que não forem
+   encontrados ficam no fim, mantendo a ordem relativa. */
+function ordenarCapitulosPelaReferencia(capitulos, referencias) {
+  const refs = (referencias || []).map(t => ({ n: normalizarParaOrdem(t), num: numeroDoTitulo(t) })).filter(r => r.n);
+  const usados = new Set();
+  const achar = c => {
+    const n = normalizarParaOrdem(c.titulo);
+    const num = numeroDoTitulo(c.titulo);
+    // pré-texto, capa, sumário e dedicatória ficam antes de tudo
+    if (n && /^(pre texto|antes do primeiro|antes do 1|front matter|capa|sumario|dedicatoria|epigrafe|creditos)/.test(n)) return -2;
+    let k = -1;
+    if (n) for (let i = 0; i < refs.length; i++) if (!usados.has(i) && refs[i].n === n) { k = i; break; }
+    if (k < 0 && n.length >= 6) for (let i = 0; i < refs.length; i++) if (!usados.has(i) && (refs[i].n.includes(n) || n.includes(refs[i].n))) { k = i; break; }
+    if (k < 0 && num !== null) for (let i = 0; i < refs.length; i++) if (!usados.has(i) && refs[i].num === num) { k = i; break; }
+    if (k >= 0) usados.add(k);
+    return k;
+  };
+  const chaves = capitulos.map(achar);
+  const ordem = capitulos.map((_, i) => i).sort((a, b) => {
+    const ka = chaves[a] < 0 ? (chaves[a] === -2 ? -1 : Infinity) : chaves[a];
+    const kb = chaves[b] < 0 ? (chaves[b] === -2 ? -1 : Infinity) : chaves[b];
+    return ka === kb ? a - b : ka - kb;
+  });
+  return { ordem, encontrados: chaves.filter(k => k >= 0).length, referencias: refs.length };
+}
+function sectPrFinalDoCorpo(bodyInner) {
+  const m = bodyInner.match(/<w:sectPr\b(?:(?!<\/w:sectPr>|<\/w:p>)[\s\S])*<\/w:sectPr>\s*$/);
+  return m ? { idx: m.index, xml: m[0].trimEnd() } : null;
+}
+
 function parseDocxForSplit(xml, curTitle) {
   const bodyTagIdx = xml.indexOf("<w:body");
   const bodyOpenEnd = bodyTagIdx >= 0 ? xml.indexOf(">", bodyTagIdx) + 1 : 0;
   const bodyCloseIdx = xml.lastIndexOf("</w:body>") > 0 ? xml.lastIndexOf("</w:body>") : xml.length;
   const bodyInner = xml.slice(bodyOpenEnd, bodyCloseIdx);
-  const sectM = bodyInner.match(/<w:sectPr[\s\S]*?<\/w:sectPr>\s*$/);
-  const sectPr = sectM ? sectM[0] : "";
-  const contentEnd = sectM ? (bodyOpenEnd + sectM.index) : bodyCloseIdx;
+  const sectM = sectPrFinalDoCorpo(bodyInner);
+  const sectPr = sectM ? sectM.xml : "";
+  const contentEnd = sectM ? (bodyOpenEnd + sectM.idx) : bodyCloseIdx;
   const xmlHead = xml.slice(0, bodyOpenEnd);
   const xmlTail = sectPr + xml.slice(bodyCloseIdx);
 
@@ -1673,31 +1817,43 @@ function abrirPreAnaliseDivisaoModal(vol, cuts, xml) {
 }
 
 async function lerErroDriveResposta(res, contexto) {
+  const bruto = await res.text();
   let data = null;
-  try { data = await res.json(); } catch (_) {}
-  const detalhe = data?.error?.message || res.statusText || "Resposta sem detalhes";
+  try { data = JSON.parse(bruto); } catch (_) {}
+  const detalhe = data?.error?.message || (bruto && bruto.slice(0, 180)) || res.statusText || "Resposta sem detalhes";
+  const extras = (data?.error?.errors || []).map(e => e.reason).filter(r => r && r !== "badRequest");
   if (res.status === 401) DRIVE_TOKEN = "";
-  const erro = new Error(`${contexto} (HTTP ${res.status}): ${detalhe}${res.status === 401 ? " Reconecte ao Google Drive e tente novamente." : ""}`);
+  const erro = new Error(`${contexto} (HTTP ${res.status}): ${detalhe}${extras.length ? " [" + extras.join(", ") + "]" : ""}${res.status === 401 ? " Reconecte ao Google Drive e tente novamente." : ""}`);
+  erro.status = res.status;
   erro.driveReasons = (data?.error?.errors || []).map(e => e.reason);
   return erro;
 }
 
 /* Upload resumable aceita capítulos grandes e separa os metadados do binário.
    Não repetir automaticamente uma criação cujo resultado ficou desconhecido. */
-async function criarCapituloDrive(blob, titulo, pastaId, token) {
-  if (typeof pastaId !== "string" || !pastaId.trim()) throw new Error("Não foi possível confirmar a pasta de capítulos no Drive. Nenhum arquivo será enviado sem destino.");
-  const meta = { name: titulo.slice(0, 120), parents: [pastaId], mimeType: "application/vnd.google-apps.document" };
-  const inicio = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,webViewLink&supportsAllDrives=true", {
+async function enviarArquivoDrive(blob, meta, token, titulo) {
+  const tipo = blob.type || "application/octet-stream";
+  const inicio = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,webViewLink,mimeType&supportsAllDrives=true", {
     method: "POST",
-    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json; charset=UTF-8", "X-Upload-Content-Type": blob.type, "X-Upload-Content-Length": String(blob.size) },
+    headers: {
+      Authorization: "Bearer " + token,
+      "Content-Type": "application/json; charset=UTF-8",
+      "X-Upload-Content-Type": tipo,
+      "X-Upload-Content-Length": String(blob.size)
+    },
     body: JSON.stringify(meta)
   });
   if (!inicio.ok) throw await lerErroDriveResposta(inicio, `Não foi possível iniciar o envio de “${titulo}”`);
   const local = inicio.headers.get("Location");
   if (!local || !/^https:\/\/(?:www|content)\.googleapis\.com\//i.test(local)) throw new Error("O Drive não forneceu uma sessão de upload válida. Nenhum capítulo foi confirmado.");
+  const faixa = blob.size > 0 ? `bytes 0-${blob.size - 1}/${blob.size}` : "bytes */0";
   let envio;
   try {
-    envio = await fetch(local, { method: "PUT", headers: { Authorization: "Bearer " + token, "Content-Type": blob.type }, body: blob });
+    envio = await fetch(local, {
+      method: "PUT",
+      headers: { Authorization: "Bearer " + token, "Content-Type": tipo, "Content-Range": faixa },
+      body: blob.size ? blob : undefined
+    });
   } catch (_) {
     throw new Error(`A conexão caiu durante o envio de “${titulo}”. Verifique a pasta de capítulos no Drive antes de tentar novamente; a criação não pôde ser confirmada.`);
   }
@@ -1706,6 +1862,26 @@ async function criarCapituloDrive(blob, titulo, pastaId, token) {
   try { created = await envio.json(); } catch (_) {}
   if (!created?.id) throw new Error(`O Drive não confirmou o ID de “${titulo}”. Verifique a pasta de capítulos antes de tentar novamente.`);
   return created;
+}
+async function criarCapituloDrive(blob, titulo, pastaId, token) {
+  if (typeof pastaId !== "string" || !pastaId.trim()) throw new Error("Não foi possível confirmar a pasta de capítulos no Drive. Nenhum arquivo será enviado sem destino.");
+  const nome = (titulo || "Capítulo").trim().slice(0, 120) || "Capítulo";
+  const tipoDocx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+  const alvo = "application/vnd.google-apps.document";
+  const pais = [pastaId];
+  const conferir = c => { if (c) c.comoDocx = !!c.mimeType && c.mimeType !== alvo; return c; };
+  try {
+    return conferir(await enviarArquivoDrive(blob, { name: nome, parents: pais, mimeType: alvo }, token, nome));
+  } catch (e) {
+    if (blob.type !== tipoDocx || e.status !== 400) throw e;
+    const criado = await enviarArquivoDrive(blob, {
+      name: nome.replace(/\.docx$/i, "") + ".docx",
+      parents: pais,
+      mimeType: tipoDocx
+    }, token, nome);
+    criado.comoDocx = true;
+    return conferir(criado);
+  }
 }
 
 function pedirDocxLocalGrande(nome, prog) {
@@ -1783,6 +1959,7 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
         url: isDocxFull ? (meta.webViewLink || `https://drive.google.com/file/d/${finalId}/view`) : `https://docs.google.com/document/d/${finalId}/edit`,
         nome: meta.name || "Arquivo completo"
       };
+      desmarcarExcluido("full:" + vol.id);
       prog.remove(); save(); render();
       toast("Arquivo completo (Full) vinculado ao volume!");
       return;
@@ -1801,6 +1978,7 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
       let added = 0;
       for (let i = 0; i < files.length; i++) {
         const f = files[i];
+        desmarcarExcluido("cap:" + f.id);
         setSt(`Lendo capítulo ${i + 1} de ${files.length}: ${f.name}`, Math.round(((i + 1) / files.length) * 100));
         const isDocxItem = f.mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || /\.docx$/i.test(f.name || "");
         let txt = "";
@@ -1864,13 +2042,15 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
         }
         prog.style.display = "";
 
-        const enc = new TextEncoder();
+        let enviadosComoDocx = 0;
         for (let i = 0; i < aprovados.length; i++) {
           const ch = aprovados[i];
           setSt(`Criando capítulo ${i + 1} de ${aprovados.length} no Drive: ${ch.titulo.slice(0, 40)}…`, Math.round(((i + 1) / aprovados.length) * 100));
           const chapterXml = xmlHead + limparQuebraInicialXml(xml.slice(ch.ini, ch.fim)) + xmlTail;
-          const docxBlob = await montarZip(ents, { "word/document.xml": enc.encode(chapterXml) });
+          const docxBlob = await docxDoCapitulo(ents, chapterXml);
           const created = await criarCapituloDrive(docxBlob, ch.titulo, capsFolderId, token);
+          if (created.comoDocx) enviadosComoDocx++;
+            desmarcarExcluido("cap:" + created.id);
             vol.capitulos.push({
               driveId: created.id,
               url: created.webViewLink || ("https://docs.google.com/document/d/" + created.id + "/edit"),
@@ -1881,7 +2061,8 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
           save(); // Preserve cada ID confirmado, mesmo se um capítulo posterior falhar.
         }
         prog.remove(); save(); render();
-        toast(`${criadosNestaImportacao} capítulo(s) criado(s) e confirmado(s) no Google Drive!`);
+        const avisoDocx = enviadosComoDocx ? ` ${enviadosComoDocx} capítulo(s) foram salvos como Word (.docx) porque o Google não converteu o arquivo em documento.` : "";
+        toast(`${criadosNestaImportacao} capítulo(s) criado(s) e confirmado(s) no Google Drive!${avisoDocx}`);
         return;
       }
 
@@ -2084,6 +2265,7 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
       if (chunks.length <= 1) {
         const pal = chunks[0] ? chunks[0].texto.split(/\s+/).filter(Boolean).length : 0;
         if (!vol.capitulos.some(c => c.driveId === id)) {
+          desmarcarExcluido("cap:" + id);
           vol.capitulos.push({ driveId: id, url: `https://docs.google.com/document/d/${id}/edit`, titulo: meta.name || curTitle, palavras: pal });
           save(); render();
           toast("Documento importado para o volume!");
@@ -2121,6 +2303,7 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
         const styleTag = headCss || `<style>body{font-family:Georgia,'Times New Roman',serif;font-size:12pt;line-height:1.5}p{margin:0 0 10pt}</style>`;
         const docHtml = `<!DOCTYPE html><html><head><meta charset="utf-8">${styleTag}</head><body>${ch.hasHeading ? "" : `<h1>${esc(ch.titulo)}</h1>`}${ch.html}</body></html>`;
         const created = await criarCapituloDrive(new Blob([docHtml], { type: "text/html" }), ch.titulo, capsFolderId, token);
+          desmarcarExcluido("cap:" + created.id);
           vol.capitulos.push({
             driveId: created.id,
             url: created.webViewLink || ("https://docs.google.com/document/d/" + created.id + "/edit"),
@@ -2214,17 +2397,27 @@ function abrirImportarManuscritoModal(vol) {
     <p class="muted" style="line-height:1.5;margin-top:0">Escolha de onde deseja importar os capítulos para <b>${esc(vol.nome)}</b>:</p>
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
       <button class="btn primary" id="im-drive" style="justify-content:center">📁 Selecionar no Google Drive</button>
-      <button class="btn" id="im-docx" style="justify-content:center">📄 Escolher arquivo .docx do computador</button>
+      <button class="btn" id="im-docx" style="justify-content:center">📄 Escolher arquivo .docx do computador</button><button class="btn" id="im-link" style="justify-content:center">🔗 Dividir a partir de link</button>
     </div>
   </div>`;
   document.body.appendChild(m);
   $("#im-close", m).onclick = () => m.remove();
   $("#im-drive", m).onclick = () => { m.remove(); abrirSeletorDrive(vol); };
+  $("#im-link", m).onclick = () => { m.remove(); dividirLinkDrive(vol); };
   $("#im-docx", m).onclick = () => { m.remove(); ACT.atualizar(); };
 }
 
 async function lerManuscritoDrive(vol) {
   return abrirSeletorDrive(vol);
+}
+
+async function dividirLinkDrive(vol) {
+  if (!vol || (vol.capitulos || []).length) { toast("Remova os capítulos existentes antes de dividir novamente.", true); return; }
+  const raw = prompt("Cole o link do arquivo ou da pasta do Google Drive:");
+  if (!raw || !raw.trim()) return;
+  const ref = extractDriveId(raw.trim());
+  if (!ref) { toast("Esse link não parece ser um arquivo ou pasta do Google Drive.", true); return; }
+  await lerManuscritoDrivePorId(vol, ref.id, !ref.isFolder);
 }
 
 let LOADER_TM = null;
@@ -2285,6 +2478,40 @@ function marcarExcluido(...keys) {
   }
 }
 
+function desmarcarExcluido(...keys) {
+  if (!state) return;
+  state._deletedIds = state._deletedIds || {};
+  state._restoredIds = state._restoredIds || {};
+  const now = Date.now() + 1;
+  keys.filter(Boolean).forEach(k => {
+    const key = String(k);
+    delete state._deletedIds[key];
+    state._restoredIds[key] = now;
+  });
+  const restored = Object.keys(state._restoredIds);
+  if (restored.length > 600) restored.sort((a, b) => state._restoredIds[a] - state._restoredIds[b]).slice(0, restored.length - 500).forEach(k => delete state._restoredIds[k]);
+}
+
+function registrarRestauracaoEstado(s) {
+  for (const v of (s?.volumes || [])) {
+    desmarcarExcluido("vol:" + v.id);
+    if (v.arquivoFull?.driveId) desmarcarExcluido("full:" + v.id);
+    for (const c of (v.capitulos || [])) {
+      if (c.driveId) desmarcarExcluido("cap:" + c.driveId.replace(/_\d+$/, ""));
+      if (c.rascId) desmarcarExcluido("rasc:" + c.rascId);
+    }
+    const walk = (nodes, prefix) => (nodes || []).forEach(n => {
+      if (n.id) desmarcarExcluido(prefix + ":" + n.id);
+      for (const it of (n.itens || [])) desmarcarExcluido(it.id, it.driveId, it.url);
+      walk(n.filhos, prefix);
+    });
+    walk(v.anexos, "anx"); walk(v.fisica, "fis"); walk(v.pendSecoes, "pend");
+  }
+  for (const [items, prefix] of [[s?.fichas, "ficha"], [s?.rascunhos, "rasc"], [s?.mapas, "mapa"], [s?.diario, "dia"], [s?.settings?.readerLinks, "rl"]]) {
+    for (const item of (items || [])) if (item?.id) desmarcarExcluido(prefix + ":" + item.id);
+  }
+}
+
 function mesclarListaPorChave(loc, rem, getKey, delMap, remoteNewer) {
   const out = [];
   const seen = new Map();
@@ -2323,7 +2550,12 @@ function mesclarEstadoDrive(loc, rem, remoteTs) {
   const localTs = Number(loc._updatedAt || 0);
   const remoteNewer = remoteTs > localTs + 1000;
   const delMap = Object.assign({}, rem._deletedIds || {}, loc._deletedIds || {});
+  const restoredMap = Object.assign({}, rem._restoredIds || {}, loc._restoredIds || {});
+  for (const [key, restoredAt] of Object.entries(restoredMap)) {
+    if (Number(restoredAt) > Number(delMap[key] || 0)) delete delMap[key];
+  }
   loc._deletedIds = delMap;
+  loc._restoredIds = restoredMap;
 
   // Mescla volumes preservando criações dos dois lados
   const locVols = Array.isArray(loc.volumes) ? loc.volumes : [];
@@ -2350,7 +2582,8 @@ function mesclarEstadoDrive(loc, rem, remoteTs) {
     const mergedFis = mesclarArvoreSecoes(cur.fisica, v.fisica, "fis", delMap, remoteNewer);
     const mergedPend = mesclarArvoreSecoes(cur.pendSecoes, v.pendSecoes, "pend", delMap, remoteNewer);
     const winner = (isRemote && remoteNewer) || (!isRemote && !remoteNewer) ? v : cur;
-    const mergedFull = (!delMap["full:" + v.id] && (winner.arquivoFull || cur.arquivoFull || v.arquivoFull)) || undefined;
+    const candidateFull = winner.arquivoFull || cur.arquivoFull || v.arquivoFull;
+    const mergedFull = !delMap["full:" + v.id] ? candidateFull : undefined;
     const updated = Object.assign({}, cur, winner, {
       capitulos: mergedCaps,
       anexos: mergedAnx,
@@ -2420,7 +2653,9 @@ async function sincronizarDrive() {
       const dl = await fetch(`https://www.googleapis.com/drive/v3/files/${remote.id}?alt=media`, {
         headers: { Authorization: "Bearer " + token }
       });
-      remoteJson = dl.ok ? await dl.json().catch(() => null) : null;
+      if (!dl.ok) throw new Error("Não foi possível baixar os dados do Drive (" + dl.status + "). Nada foi sobrescrito.");
+      remoteJson = await dl.json().catch(() => null);
+      if (!remoteJson?.state) throw new Error("O arquivo de dados do Drive está inválido. Nada foi sobrescrito.");
       if (remoteJson?.state) {
         const remoteTs = Number(remoteJson.updatedAt || remoteJson.state._updatedAt || 0);
         if (!state.volumes?.length && remoteJson.state.volumes?.length) {
@@ -2474,10 +2709,11 @@ async function sincronizarDrive() {
           const capsData = await capsRes.json();
           const knownIds = new Set(v.capitulos.filter(c => c.driveId).map(c => c.driveId.replace(/_\d+$/, "")));
           for (const f of (capsData.files || [])) {
-            if (knownIds.has(f.id) || delMap["cap:" + f.id]) continue;
+            if (knownIds.has(f.id)) continue;
             const isDocxItem = f.mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || /\.docx$/i.test(f.name || "");
             const isGDoc = f.mimeType === "application/vnd.google-apps.document";
             if (!isDocxItem && !isGDoc) continue;
+            if (delMap["cap:" + f.id]) continue;
             v.capitulos.push({
               driveId: f.id,
               url: isDocxItem ? (f.webViewLink || `https://drive.google.com/file/d/${f.id}/view`) : `https://docs.google.com/document/d/${f.id}/edit`,
@@ -2507,7 +2743,8 @@ async function sincronizarDrive() {
     state._updatedAt = syncNow;
     state._syncedAt = syncNow;
     await DB.set("kv", "state", state);
-    render();
+    const editorComDriveAberto = rota === "escrever" && !!((DOC_VIEW && DOC_VIEW.driveId) || rascAtual()?.driveId);
+    if (!DRIVE_RESTORE_REQUIRED && !editorComDriveAberto) render();
     const payload = JSON.stringify({ app: "atelie", updatedAt: syncNow, state }, null, 2);
 
     if (!remote) {
@@ -2519,8 +2756,9 @@ async function sincronizarDrive() {
         method: "POST", headers: { Authorization: "Bearer " + token }, body: form
       });
       if (!up.ok) throw new Error("Erro ao criar atelie-db.json no Drive.");
+      localStorage.setItem("atelie_drive_sync_ok_at", String(syncNow));
       toast("Sincronizado! Base criada na pasta Ateliê do Drive.");
-      return;
+      return true;
     }
 
     const up = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${remote.id}?uploadType=media`, {
@@ -2529,10 +2767,13 @@ async function sincronizarDrive() {
       body: payload
     });
     if (!up.ok) throw new Error("Erro ao atualizar atelie-db.json no Drive.");
+    localStorage.setItem("atelie_drive_sync_ok_at", String(syncNow));
     if (folderErrors.length) toast("Sincronizado com avisos nas pastas: " + folderErrors.join(" | "), true);
     else toast("Sincronizado e alinhado com o Google Drive!");
+    return true;
   } catch (err) {
     toast((err && err.message) || "Erro ao sincronizar com o Drive.", true);
+    return false;
   } finally {
     const syncBtn = $('[data-act="drive-sync"]');
     if (syncBtn) syncBtn.textContent = "Sincronizar com Drive";
@@ -2540,7 +2781,7 @@ async function sincronizarDrive() {
 }
 
 setInterval(() => {
-  if (DRIVE_TOKEN && getAuthEmail() && !$("#onboard-screen")) sincronizarDrive();
+  if (DRIVE_TOKEN && getAuthEmail() && !DRIVE_RESTORE_REQUIRED && !$("#onboard-screen")) sincronizarDrive();
 }, 120000);
 
 async function uploadAnexoDrive(vol, file, subName, baseFolder = "Anexos") {
@@ -2583,7 +2824,7 @@ function getAllowedEmails() {
 function getAuthEmail() {
   return (localStorage.getItem("atelie_auth_email") || "").trim().toLowerCase();
 }
-let OB_ANIM_TM = null;
+let OB_ANIM_TM = null, ONBOARD_PREVIEW_ONLY = false;
 function desenharOnboardingTaverna() {
   document.body.classList.add("auth-lock");
   let el = $("#onboard-screen");
@@ -2653,6 +2894,16 @@ function desenharOnboardingTaverna() {
       }, 2200);
       setTimeout(() => {
         if (fase !== "intro") return;
+        if (ONBOARD_PREVIEW_ONLY) {
+          ONBOARD_PREVIEW_ONLY = false;
+          delete state.settings.forceOnboarding;
+          save();
+          stopAnim();
+          el.remove();
+          document.body.classList.remove("auth-lock");
+          render();
+          return;
+        }
         fase = "q1";
         const stg = $("#ob-stage", el);
         const hud = $("#ob-hud", el);
@@ -2890,17 +3141,22 @@ function desenharOnboardingTaverna() {
   return true;
 }
 
-let LOGIN_ANIM_TM = null;
+let LOGIN_ANIM_TM = null, LOGIN_SLEEP_TM = null;
 function desenharLogin() {
   if ($("#onboard-screen")) return true;
-  if (state?.settings?.forceOnboarding || (!state?.settings?.onboardingDone && (!getGoogleClientId() || !getDriveRootFolderId()))) {
+  const driveConfigReady = !!(getGoogleClientId() && getDriveRootFolderId());
+  if (driveConfigReady && state?.settings?.forceOnboarding && !ONBOARD_PREVIEW_ONLY) {
+    delete state.settings.forceOnboarding;
+    save();
+  }
+  if (!DRIVE_RESTORE_REQUIRED && (ONBOARD_PREVIEW_ONLY || (!driveConfigReady && (state?.settings?.forceOnboarding || !state?.settings?.onboardingDone)))) {
     return desenharOnboardingTaverna();
   }
   const ob = $("#onboard-screen"); if (ob) ob.remove();
   let el = $("#login-screen");
   const email = getAuthEmail();
   const allowed = getAllowedEmails();
-  if (email && allowed.includes(email)) {
+  if (!DRIVE_RESTORE_REQUIRED && email && allowed.includes(email)) {
     document.body.classList.remove("auth-lock");
     if (LOGIN_ANIM_TM) { clearInterval(LOGIN_ANIM_TM); LOGIN_ANIM_TM = null; }
     if (el) el.remove();
@@ -2910,30 +3166,40 @@ function desenharLogin() {
   if (!el) {
     el = document.createElement("div");
     el.id = "login-screen";
-    el.style.cssText = "position:fixed;inset:0;z-index:9999;background:radial-gradient(circle at 50% 32%,rgba(200,30,50,.22),rgba(212,167,89,.06) 40%,transparent 70%),#0b080d;display:grid;place-items:center;padding:20px";
+    el.style.cssText = "position:fixed;inset:0;z-index:9999;background:radial-gradient(circle at 50% 34%,rgba(212,167,89,.13),rgba(42,29,18,.42) 44%,#09070a 82%);display:grid;place-items:center;padding:20px;transition:opacity .65s ease";
     document.body.appendChild(el);
   }
   const googleSvg = `<svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>`;
-  el.innerHTML = `<div class="panel" style="max-width:390px;width:100%;padding:34px 30px 26px;text-align:center;background:linear-gradient(180deg,rgba(28,20,30,.96),rgba(17,12,19,.98));border:1px solid rgba(212,167,89,.38);outline:1px solid rgba(212,167,89,.13);outline-offset:-8px;box-shadow:0 24px 70px rgba(0,0,0,.78),0 0 40px rgba(200,30,50,.12);border-radius:14px">
-    <div id="login-ana-spr" style="width:96px;height:96px;background:url('assets/ana-sheet.png') 0 0/384px 384px no-repeat;margin:0 auto 10px;filter:drop-shadow(0 8px 18px rgba(0,0,0,.65))"></div>
-    <h1 style="margin:0 0 10px;font-size:30px;letter-spacing:.06em;color:var(--gold,#e4be73);text-shadow:0 2px 10px rgba(0,0,0,.6)">Taverna</h1>
-    <div style="height:1px;width:72%;margin:0 auto 22px;background:linear-gradient(90deg,transparent,rgba(212,167,89,.55),transparent)"></div>
+  el.innerHTML = `<style>@keyframes loginZzz{0%,100%{transform:translateY(0);opacity:.5}50%{transform:translateY(-7px);opacity:1}}</style>
+  <div style="max-width:390px;width:100%;padding:24px 30px;text-align:center;background:transparent;border:0;outline:0;box-shadow:none;position:relative">
+    <div style="position:relative;width:220px;height:220px;margin:0 auto 12px;display:grid;place-items:center">
+      <div style="position:absolute;bottom:13px;width:120px;height:20px;border-radius:50%;background:radial-gradient(ellipse,rgba(0,0,0,.58),transparent 70%)"></div>
+      <div id="login-ana-spr" style="width:192px;height:192px;background:url('assets/ana-sheet.png') 0 0/768px 768px no-repeat;filter:drop-shadow(0 10px 22px rgba(0,0,0,.65));position:relative;transition:transform .55s cubic-bezier(.2,.8,.2,1),filter .55s ease"></div>
+      <div id="login-zzz" style="display:none;position:absolute;top:7px;right:23px;color:#b89758;font:600 13px Silkscreen,monospace;animation:loginZzz 1.8s ease-in-out infinite">Zzz...</div>
+    </div>
     <button class="btn" id="login-google" style="width:100%;justify-content:center;gap:10px;background:linear-gradient(180deg,#261a24,#1a1119);color:#f3e7d3;border:1px solid rgba(212,167,89,.45);font-weight:600;padding:12px 16px;border-radius:10px;box-shadow:0 6px 18px rgba(0,0,0,.45)">${googleSvg} Entrar com Google</button>
     <div id="login-err" class="warn" style="font-size:12px;margin-top:12px;min-height:16px"></div>
   </div>`;
   if (LOGIN_ANIM_TM) clearInterval(LOGIN_ANIM_TM);
-  let lf = 0;
+  if (LOGIN_SLEEP_TM) clearTimeout(LOGIN_SLEEP_TM);
+  let lf = 0, loginMode = "run";
   const spLogin = $("#login-ana-spr", el);
   if (spLogin) {
-    setSpriteFrame(spLogin, "idle", 0, 96);
+    setSpriteFrame(spLogin, "run", 0, 192);
     LOGIN_ANIM_TM = setInterval(() => {
       if (!document.body.contains(spLogin)) { clearInterval(LOGIN_ANIM_TM); LOGIN_ANIM_TM = null; return; }
       lf++;
-      setSpriteFrame(spLogin, "idle", lf, 96);
-    }, 170);
+      setSpriteFrame(spLogin, loginMode, lf, 192);
+    }, 125);
+    LOGIN_SLEEP_TM = setTimeout(() => {
+      if (!document.body.contains(spLogin)) return;
+      loginMode = "rest"; lf = 0;
+      setSpriteFrame(spLogin, "rest", 0, 192);
+      const z = $("#login-zzz", el); if (z) z.style.display = "";
+    }, 2200);
   }
 
-  const finishLogin = (userEmail, syncAfter = false) => {
+  const finishLogin = async (userEmail, syncAfter = false) => {
     const norm = (userEmail || "").trim().toLowerCase();
     if (!norm || !getAllowedEmails().includes(norm)) {
       $("#login-err", el).textContent = "E-mail não liberado: " + (norm || "inválido");
@@ -2941,11 +3207,39 @@ function desenharLogin() {
       return;
     }
     localStorage.setItem("atelie_auth_email", norm);
+    let restoredDuringLogin = false;
+    if (DRIVE_RESTORE_REQUIRED) {
+      const button = $("#login-google", el);
+      if (button) { button.disabled = true; button.textContent = "Recuperando dados do Drive…"; }
+      $("#login-err", el).textContent = "Conta confirmada. Aguarde enquanto recupero seus dados.";
+      const ok = await sincronizarDrive();
+      if (!ok) {
+        if (button) { button.disabled = false; button.innerHTML = `${googleSvg} Tentar novamente`; }
+        $("#login-err", el).textContent = "Não consegui recuperar os dados. Confira sua conexão e tente novamente.";
+        DRIVE_TOKEN = "";
+        return;
+      }
+      DRIVE_RESTORE_REQUIRED = false;
+      restoredDuringLogin = true;
+    }
+    if (LOGIN_SLEEP_TM) { clearTimeout(LOGIN_SLEEP_TM); LOGIN_SLEEP_TM = null; }
     if (LOGIN_ANIM_TM) { clearInterval(LOGIN_ANIM_TM); LOGIN_ANIM_TM = null; }
+    const zzz = $("#login-zzz", el); if (zzz) zzz.style.display = "none";
+    const ana = $("#login-ana-spr", el);
+    if (ana) {
+      ana.style.transform = "translateY(-16px) scale(1.06)";
+      setSpriteFrame(ana, "jump", 0, 192);
+      await new Promise(resolve => setTimeout(resolve, 520));
+      setSpriteFrame(ana, "idle", 0, 192);
+      ana.style.transform = "translateY(0) scale(1)";
+      await new Promise(resolve => setTimeout(resolve, 180));
+    }
+    el.style.opacity = "0";
+    await new Promise(resolve => setTimeout(resolve, 650));
     el.remove();
     render();
     toast("Bem-vinda, " + norm);
-    if (syncAfter) sincronizarDrive();
+    if (syncAfter && !restoredDuringLogin) sincronizarDrive();
   };
 
   $("#login-google", el).onclick = async () => {
@@ -2957,7 +3251,7 @@ function desenharLogin() {
       });
       if (!res.ok) throw new Error("Não foi possível ler seu e-mail Google.");
       const info = await res.json();
-      finishLogin(info.email, true);
+      await finishLogin(info.email, true);
     } catch (err) {
       $("#login-err", el).textContent = (err && err.message) || "Erro no login Google.";
     }
@@ -3568,6 +3862,7 @@ function render() {
     $("#main").innerHTML = `<div class="wrap ${rota === "escrever" ? "larga" : ""}">${v()}</div>`;
     if (isDocWide) bindDocSplitResizers();
   }
+  if (isGlobalSplit || (isDocEditor && SPLIT_OPEN)) enriquecerGuiaSecundaria(getActiveSplitTab(), $("#doc-pane-right"));
   const tavNome = (state.settings?.tavernaNome || "").trim() || "Taverna";
   const bn = $("#brand-nome"); if (bn) bn.textContent = tavNome;
   document.title = tavNome;
@@ -4410,6 +4705,15 @@ function ensurePendencias(v) {
 }
 let PSEC_OPEN = {};
 
+function urlEditorGoogleDrive(url) {
+  const m = String(url || "").match(/docs\.google\.com\/(document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/i);
+  return m ? urlGoogleContaApp(`https://docs.google.com/${m[1]}/d/${m[2]}/edit`) : "";
+}
+function urlEditorPorMime(id, mime) {
+  const tipo = { "application/vnd.google-apps.document": "document", "application/vnd.google-apps.spreadsheet": "spreadsheets", "application/vnd.google-apps.presentation": "presentation" }[mime];
+  return id && tipo ? urlGoogleContaApp(`https://docs.google.com/${tipo}/d/${id}/edit`) : "";
+}
+
 function renderAnexoNode(s, volId, pathArr = []) {
   const curPath = s.criarPasta !== false ? [...pathArr, s.nome] : pathArr;
   const pathStr = curPath.join("/");
@@ -4430,6 +4734,7 @@ function renderAnexoNode(s, volId, pathArr = []) {
       ${(s.itens || []).map((it, idx) => { const meta = fmtAnexoMeta(it); return `<div style="padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg);display:flex;justify-content:space-between;align-items:center;gap:10px">
         <div style="min-width:0;flex:1"><b>${esc(it.titulo)}</b>${(it.nota || meta) ? `<div class="faint" style="font-size:12px;margin-top:2px">${[it.nota ? esc(it.nota) : "", meta ? esc(meta) : ""].filter(Boolean).join(" · ")}</div>` : ""}</div>
         <div class="row" style="gap:6px">
+          ${urlEditorGoogleDrive(it.url) ? `<a class="btn sm primary" href="${esc(urlEditorGoogleDrive(it.url))}" target="_blank" rel="noreferrer" title="Abrir no modo edição do Google Docs">Editar</a>` : ""}
           ${it.url ? `<button class="btn sm ghost" data-act="anx-ver" data-url="${esc(it.url)}" data-tit="${esc(it.titulo)}">Ver</button>` : ""}
           <button class="btn sm ghost" data-act="anx-mv-it" data-vol="${volId}" data-sec="${s.id}" data-idx="${idx}" title="Mover anexo para outra seção ou volume">⇄</button>
           <button class="btn sm ghost" data-act="anx-rm-it" data-vol="${volId}" data-sec="${s.id}" data-idx="${idx}" title="Remover anexo">✕</button>
@@ -4635,7 +4940,7 @@ function vVolumeDetalhe(v) {
     const pubMap = state.publicados || {};
     const selKeys = caps.map((c, idx) => `${v.id}:${c.rascId || c.driveId || idx}`).filter(k => CAP_SEL[k]);
     const allSel = caps.length > 0 && selKeys.length === caps.length;
-    body = `<div class="toprow" style="margin-bottom:14px;gap:10px;flex-wrap:wrap"><h3>Capítulos registrados</h3><div class="row" style="gap:8px;flex-wrap:wrap">${caps.length ? `<button class="btn sm ghost" data-act="cap-sel-all" data-vol="${v.id}">${allSel ? "Desmarcar todos" : "Selecionar todos"}</button>` : ""}<button class="btn sm ghost" data-act="vol-pub-cfg" data-id="${v.id}" title="Configurar prefácio e posfácio de publicação">${ICON.gear}</button><button class="btn sm" data-act="vol-import" data-id="${v.id}">${ICON.refresh} Importar manuscrito</button><button class="btn sm primary" data-act="vol-esc" data-id="${v.id}">${ICON.plus} Escrever capítulo</button></div></div>
+    body = `<div class="toprow" style="margin-bottom:14px;gap:10px;flex-wrap:wrap"><h3>Capítulos registrados</h3><div class="row" style="gap:8px;flex-wrap:wrap">${caps.length ? `<button class="btn sm ghost" data-act="cap-sel-all" data-vol="${v.id}">${allSel ? "Desmarcar todos" : "Selecionar todos"}</button>` : ""}${caps.length > 1 ? `<button class="btn sm ghost" data-act="cap-ordenar-full" data-id="${v.id}" title="Reordenar pela ordem do manuscrito completo">↕ Ordenar pelo Full</button>` : ""}<button class="btn sm ghost" data-act="vol-pub-cfg" data-id="${v.id}" title="Configurar prefácio e posfácio de publicação">${ICON.gear}</button><button class="btn sm" data-act="vol-import" data-id="${v.id}">${ICON.refresh} Importar manuscrito</button><button class="btn sm" data-act="vol-dividir-link" data-id="${v.id}" ${caps.length ? `disabled title="Remova os capítulos existentes para dividir novamente"` : ""}>🔗 Dividir a partir de link</button><button class="btn sm primary" data-act="vol-esc" data-id="${v.id}">${ICON.plus} Escrever capítulo</button></div></div>
       ${v.arquivoFull ? `<section class="panel" style="margin-bottom:14px;border-color:#5b2530;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div style="cursor:pointer;flex:1" data-act="doc-abrir" data-id="${esc(v.arquivoFull.driveId)}" data-tit="${esc(v.arquivoFull.nome)}" data-vol="${v.id}" data-url="${esc(v.arquivoFull.url || "")}">
           <div class="eyebrow" style="margin-bottom:2px">ARQUIVO COMPLETO (FULL)</div>
@@ -4775,20 +5080,33 @@ function abrirVolumeModal(id) {
     <input type="number" id="vol-ordem" min="0" value="${existing?.ordem || vols.length + 1}">
     <label class="f">Imagem de capa</label>
     <input type="file" id="vol-capa-file" accept="image/*">
-    <div id="vol-capa-prev" style="margin-top:8px">${capaData ? `<img src="${esc(capaData)}" style="max-height:140px;border-radius:6px">` : ""}</div>
+    <div class="row" style="align-items:flex-start;gap:12px;margin-top:10px">
+      <div id="vol-capa-prev" style="width:94px;height:108px;flex:none;overflow:hidden;background:var(--panel2);border:1px solid var(--line2);border-radius:7px;display:grid;place-items:center;color:var(--faint);font-size:11px">${capaData ? `<img src="${esc(capaData)}" style="width:100%;height:100%;object-fit:cover">` : "Prévia"}</div>
+      <div><p class="muted" style="font-size:12px;line-height:1.5;margin:0 0 8px">A capa aparece neste espaço na biblioteca. Arraste a imagem para ajustar o enquadramento.</p><button type="button" class="btn sm ghost" id="vol-capa-ajustar" ${capaData ? "" : "disabled"}>Ajustar enquadramento</button></div>
+    </div>
     <div class="mact" style="margin-top:18px">
       <button class="btn ghost" id="vol-cancel">Cancelar</button>
       <button class="btn primary" id="vol-save">Salvar volume</button>
     </div>
   </div>`;
   document.body.appendChild(m);
-  $("#vol-capa-file", m).onchange = (ev) => {
+  const atualizarPreviaCapa = () => {
+    $("#vol-capa-prev", m).innerHTML = capaData
+      ? `<img src="${esc(capaData)}" style="width:100%;height:100%;object-fit:cover">`
+      : "Prévia";
+    $("#vol-capa-ajustar", m).disabled = !capaData;
+  };
+  $("#vol-capa-ajustar", m).onclick = async () => {
+    const recortada = await editarCorteCapa(capaData);
+    if (recortada) { capaData = recortada; atualizarPreviaCapa(); }
+  };
+  $("#vol-capa-file", m).onchange = async (ev) => {
     const file = ev.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
-      capaData = String(reader.result || "");
-      $("#vol-capa-prev", m).innerHTML = `<img src="${esc(capaData)}" style="max-height:140px;border-radius:6px">`;
+    reader.onload = async () => {
+      const recortada = await editarCorteCapa(String(reader.result || ""), file.type);
+      if (recortada) { capaData = recortada; atualizarPreviaCapa(); }
     };
     reader.readAsDataURL(file);
   };
@@ -4807,6 +5125,62 @@ function abrirVolumeModal(id) {
     save(); m.remove(); render();
     toast("Volume salvo.");
   };
+}
+
+function editarCorteCapa(src, tipoOriginal = "") {
+  return new Promise(resolve => {
+    const m = document.createElement("div"); m.className = "modal";
+    m.innerHTML = `<div class="mbox" style="max-width:560px;width:min(560px,94vw)">
+      <div class="toprow" style="margin-bottom:10px"><h3 style="margin:0">Posicionar capa</h3><span class="muted" style="font-size:12px">Arraste para centralizar</span></div>
+      <div id="vol-crop-area" style="position:relative;width:min(320px,78vw);aspect-ratio:20/23;margin:0 auto 14px;overflow:hidden;outline:2px solid var(--gold);border-radius:6px;background:#111;touch-action:none;cursor:grab"></div>
+      <label class="f" for="vol-crop-zoom">Zoom</label><input id="vol-crop-zoom" type="range" min="1" max="3" step="0.01" value="1">
+      <p class="faint" style="font-size:11px;text-align:center;margin:5px 0 0">A borda indica a parte que será usada na capa do volume.</p>
+      <div class="mact" style="margin-top:16px"><button class="btn ghost" id="vol-crop-cancel">Cancelar</button><button class="btn primary" id="vol-crop-save">Usar esta imagem</button></div>
+    </div>`;
+    document.body.appendChild(m);
+    const area = $("#vol-crop-area", m), zoom = $("#vol-crop-zoom", m);
+    const img = new Image(); img.draggable = false; img.style.position = "absolute"; img.style.maxWidth = "none"; img.style.maxHeight = "none"; img.style.pointerEvents = "none"; img.style.userSelect = "none";
+    let vw = 0, vh = 0, baseW = 0, baseH = 0, scale = 1, x = 0, y = 0, dragging = false, lastX = 0, lastY = 0, settled = false;
+    const finish = value => { if (settled) return; settled = true; m.remove(); resolve(value); };
+    const clamp = () => { x = Math.min(0, Math.max(vw - baseW * scale, x)); y = Math.min(0, Math.max(vh - baseH * scale, y)); };
+    const drawPosition = () => { img.style.width = `${baseW * scale}px`; img.style.height = `${baseH * scale}px`; img.style.left = `${x}px`; img.style.top = `${y}px`; };
+    img.onload = () => {
+      vw = area.clientWidth; vh = area.clientHeight;
+      const fit = Math.max(vw / img.naturalWidth, vh / img.naturalHeight);
+      baseW = img.naturalWidth * fit; baseH = img.naturalHeight * fit;
+      scale = Number(zoom.value) || 1;
+      x = (vw - baseW * scale) / 2; y = (vh - baseH * scale) / 2;
+      clamp();
+      area.appendChild(img); drawPosition();
+    };
+    img.onerror = () => finish(null);
+    img.src = src;
+    area.ondragstart = e => e.preventDefault();
+    area.onpointerdown = e => { if (!baseW) return; dragging = true; lastX = e.clientX; lastY = e.clientY; area.setPointerCapture(e.pointerId); area.style.cursor = "grabbing"; };
+    area.onpointermove = e => { if (!dragging) return; x += e.clientX - lastX; y += e.clientY - lastY; lastX = e.clientX; lastY = e.clientY; clamp(); drawPosition(); };
+    area.onpointerup = area.onpointercancel = () => { dragging = false; area.style.cursor = "grab"; };
+    zoom.oninput = () => {
+      if (!baseW) return;
+      const next = Number(zoom.value);
+      x = vw / 2 - (vw / 2 - x) * (next / scale);
+      y = vh / 2 - (vh / 2 - y) * (next / scale);
+      scale = next; clamp(); drawPosition();
+    };
+    $("#vol-crop-cancel", m).onclick = () => finish(null);
+    $("#vol-crop-save", m).onclick = () => {
+      if (!baseW) return;
+      const outW = 900, outH = 1035, canvas = document.createElement("canvas");
+      canvas.width = outW; canvas.height = outH;
+      const ctx = canvas.getContext("2d");
+      const sx = -x / (baseW * scale) * img.naturalWidth;
+      const sy = -y / (baseH * scale) * img.naturalHeight;
+      const sw = vw / (baseW * scale) * img.naturalWidth;
+      const sh = vh / (baseH * scale) * img.naturalHeight;
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, outW, outH);
+      const png = tipoOriginal === "image/png" || src.startsWith("data:image/png");
+      finish(canvas.toDataURL(png ? "image/png" : "image/jpeg", 0.92));
+    };
+  });
 }
 
 /* ================= PAINEL ================= */
@@ -5544,38 +5918,136 @@ function getActiveSplitTab() {
 }
 function addSplitTab(tabObj) {
   const tabs = getSplitTabs();
+  const refresh = () => { save(); if (!atualizarDivisaoSemRecarregar()) render(); };
   const matchIdx = tabs.findIndex(t => (tabObj.src && t.src === tabObj.src) || (!tabObj.src && t.nome === tabObj.nome && t.html === tabObj.html));
   if (matchIdx >= 0) {
     state.settings.splitActive = matchIdx;
     SPLIT_OPEN = true;
-    save(); render();
+    refresh();
     return;
   }
   if (tabs.length >= 10) {
     toast("Limite de 10 guias atingido. Feche alguma guia para abrir outra.", true);
     return;
   }
-  tabs.push({ id: tabObj.id || uid(), nome: tabObj.nome || "Guia", src: tabObj.src || "", url: tabObj.url || "", html: tabObj.html || "" });
+  tabs.push({ id: tabObj.id || uid(), nome: tabObj.nome || "Guia", src: tabObj.src || "", url: tabObj.url || "", html: tabObj.html || "", editUrl: tabObj.editUrl || "", driveId: tabObj.driveId || "", mimeType: tabObj.mimeType || "" });
   state.settings.splitActive = tabs.length - 1;
   SPLIT_OPEN = true;
-  save(); render();
+  refresh();
+}
+function atualizarPainelSecundario() {
+  const pane = $("#doc-pane-right");
+  if (!pane) return false;
+  const tmp = document.createElement("div");
+  tmp.innerHTML = renderSecondarySplitPane();
+  const next = tmp.firstElementChild;
+  if (!next) return false;
+  pane.innerHTML = next.innerHTML;
+  return true;
+}
+function ativarGuiaSecundaria(idx) {
+  const pane = $("#doc-pane-right");
+  const tabs = getSplitTabs();
+  if (!pane || idx < 0 || idx >= tabs.length) return false;
+  state.settings.splitActive = idx;
+  save();
+  pane.querySelectorAll("[data-split-content]").forEach((el, i) => { el.style.display = i === idx ? "flex" : "none"; });
+  pane.querySelectorAll(".split-tab[data-idx]").forEach(el => el.classList.toggle("on", Number(el.dataset.idx) === idx));
+  const active = tabs[idx];
+  const open = $("#split-active-open", pane);
+  if (open) { const href = urlGoogleContaApp(active.url || active.src || ""); open.href = href; open.style.display = href ? "" : "none"; }
+  const edit = $("#split-active-edit", pane);
+  if (edit) { const href = active.editUrl || urlEditorPorMime(active.driveId, active.mimeType) || urlEditorGoogleDrive(active.url || ""); edit.href = href; edit.style.display = href ? "" : "none"; }
+  enriquecerGuiaSecundaria(active, pane);
+  return true;
+}
+async function enriquecerGuiaSecundaria(tab, pane) {
+  if (!tab || tab.mimeType || tab._mimeLoading) return;
+  const raw = [tab.driveId, tab.id, tab.url, tab.src].filter(Boolean).join(" ");
+  const id = [tab.driveId, tab.id].find(value => /^[a-zA-Z0-9_-]{20,}$/.test(value || "")) || raw.match(/(?:\/d\/|\/file\/d\/|[?&]id=)([a-zA-Z0-9_-]{20,})/)?.[1];
+  if (!id) return;
+  tab._mimeLoading = true;
+  try {
+    const token = await getDriveToken();
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?fields=id,name,mimeType,webViewLink`, { headers: { Authorization: "Bearer " + token } });
+    if (!res.ok) return;
+    const meta = await res.json();
+    tab.driveId = meta.id || id;
+    tab.mimeType = meta.mimeType || "";
+    tab.editUrl = urlEditorPorMime(tab.driveId, tab.mimeType) || urlEditorGoogleDrive(tab.url || tab.src);
+    if (meta.webViewLink && !tab.url) tab.url = meta.webViewLink;
+    const editUrl = tab.editUrl;
+    const content = pane.querySelector(`[data-split-content="${getSplitTabs().indexOf(tab)}"] iframe`);
+    if (editUrl && tab.mimeType === "application/vnd.google-apps.document" && content && !content.src.includes("/edit")) {
+      tab.src = editUrl + "?embedded=true";
+      content.src = tab.src;
+    }
+    save();
+    if (getActiveSplitTab() === tab) {
+      const edit = $("#split-active-edit", pane);
+      if (edit && editUrl) { edit.href = editUrl; edit.style.display = ""; }
+      const open = $("#split-active-open", pane);
+      if (open && tab.url) open.href = urlGoogleContaApp(tab.url);
+    }
+  } catch (_) {
+    // A guia continua utilizável mesmo se a consulta de metadados falhar.
+  } finally { delete tab._mimeLoading; }
+}
+function atualizarDivisaoSemRecarregar() {
+  const isDocEditor = rota === "escrever" && !!((DOC_VIEW && DOC_VIEW.driveId) || rascAtual()?.driveId);
+  if (isDocEditor) {
+    const box = $("#doc-split-box"), left = $("#doc-pane-left", box || document);
+    if (box && left) {
+      if (SPLIT_OPEN) {
+        const ratio = Math.max(20, Math.min(80, Number(state.settings.docSplitRatio) || 50));
+        left.style.flex = `0 0 calc(${ratio}% - 13px)`;
+        let resizer = $("#doc-split-resizer", box);
+        let right = $("#doc-pane-right", box);
+        const edge = box.querySelector('.split-edge[data-edge="right"]');
+        if (!resizer) {
+          resizer = document.createElement("div");
+          resizer.className = "split-resizer"; resizer.id = "doc-split-resizer";
+          resizer.title = "Arraste para redimensionar (duplo clique para 50/50)";
+          if (edge) edge.before(resizer); else box.appendChild(resizer);
+        }
+        if (!right) {
+          const tmp = document.createElement("div"); tmp.innerHTML = renderSecondarySplitPane();
+          right = tmp.firstElementChild;
+          if (edge) edge.before(right); else box.appendChild(right);
+        } else atualizarPainelSecundario();
+        bindDocSplitResizers();
+      } else {
+        $("#doc-pane-right", box)?.remove();
+        $("#doc-split-resizer", box)?.remove();
+        left.style.flex = "1";
+      }
+      const btn = $('[data-act="doc-split"]');
+      if (btn) {
+        btn.classList.toggle("primary", SPLIT_OPEN);
+        btn.classList.toggle("ghost", !SPLIT_OPEN);
+        btn.textContent = SPLIT_OPEN ? "◫ Fechar divisão" : "◫ Dividir editor";
+      }
+      return true;
+    }
+  }
+  return SPLIT_OPEN && atualizarPainelSecundario();
 }
 function toggleSplitPane() {
-  if (SPLIT_OPEN) { SPLIT_OPEN = false; render(); return; }
-  if (getSplitTabs().length) { SPLIT_OPEN = true; render(); return; }
+  if (SPLIT_OPEN) { SPLIT_OPEN = false; if (!atualizarDivisaoSemRecarregar()) render(); return; }
+  if (getSplitTabs().length) { SPLIT_OPEN = true; if (!atualizarDivisaoSemRecarregar()) render(); return; }
   abrirSplitDrive(true);
 }
 function docPreviewUrl(url, id, mime) {
-  if (mime === "application/vnd.google-apps.document") return `https://docs.google.com/document/d/${id}/edit?embedded=true`;
-  if (mime === "application/vnd.google-apps.spreadsheet") return `https://docs.google.com/spreadsheets/d/${id}/preview`;
-  if (mime === "application/vnd.google-apps.presentation") return `https://docs.google.com/presentation/d/${id}/preview`;
+  if (mime === "application/vnd.google-apps.document") return urlGoogleContaApp(`https://docs.google.com/document/d/${id}/edit?embedded=true`);
+  if (mime === "application/vnd.google-apps.spreadsheet") return urlGoogleContaApp(`https://docs.google.com/spreadsheets/d/${id}/preview`);
+  if (mime === "application/vnd.google-apps.presentation") return urlGoogleContaApp(`https://docs.google.com/presentation/d/${id}/preview`);
   return `https://drive.google.com/file/d/${id}/preview`;
 }
 function docExternalUrl(url, id, mime) {
-  if (url) return url;
-  if (mime === "application/vnd.google-apps.document") return `https://docs.google.com/document/d/${id}/edit`;
-  if (mime === "application/vnd.google-apps.spreadsheet") return `https://docs.google.com/spreadsheets/d/${id}/edit`;
-  if (mime === "application/vnd.google-apps.presentation") return `https://docs.google.com/presentation/d/${id}/edit`;
+  if (url) return urlGoogleContaApp(url);
+  if (mime === "application/vnd.google-apps.document") return urlGoogleContaApp(`https://docs.google.com/document/d/${id}/edit`);
+  if (mime === "application/vnd.google-apps.spreadsheet") return urlGoogleContaApp(`https://docs.google.com/spreadsheets/d/${id}/edit`);
+  if (mime === "application/vnd.google-apps.presentation") return urlGoogleContaApp(`https://docs.google.com/presentation/d/${id}/edit`);
   return `https://drive.google.com/file/d/${id}/view`;
 }
 async function abrirSplitDrive(forcePicker = false) {
@@ -5587,12 +6059,61 @@ async function abrirSplitDrive(forcePicker = false) {
     <div style="display:flex;flex-direction:column;gap:10px">
       <button class="btn primary" id="sp-app" style="justify-content:center">📚 Selecionar do app (Volumes / Anexos / Mundo)</button>
       <button class="btn" id="sp-drv" style="justify-content:center">📁 Selecionar do Google Drive</button>
+      <button class="btn" id="sp-site" style="justify-content:center">🌐 Abrir site</button>
     </div>
   </div>`;
   document.body.appendChild(m);
   $("#sp-mode-c", m).onclick = () => m.remove();
   $("#sp-app", m).onclick = () => { m.remove(); abrirSplitApp(); };
   $("#sp-drv", m).onclick = () => { m.remove(); abrirSplitDriveBrowser(); };
+  $("#sp-site", m).onclick = () => { m.remove(); abrirSplitSite(); };
+}
+
+function abrirSplitSite() {
+  const m = document.createElement("div"); m.className = "modal";
+  document.body.appendChild(m);
+  const fechar = () => m.remove();
+  const abrirSite = raw => {
+    let target;
+    try {
+      target = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+      if (target.protocol !== "http:" && target.protocol !== "https:") throw new Error("Protocolo inválido");
+    } catch (_) { toast("Digite um endereço válido, como https://exemplo.com.", true); return; }
+    fechar();
+    addSplitTab({ nome: target.hostname.replace(/^www\./i, ""), url: target.href, src: target.href });
+  };
+  const mostrarFormulario = () => {
+    m.innerHTML = `<div class="mbox" style="max-width:440px">
+      <div class="toprow" style="margin-bottom:12px"><h3>Abrir site na divisão</h3><button class="btn sm ghost" id="ss-close">✕</button></div>
+      <p class="muted" style="margin-top:0">Cole o endereço completo do site. Alguns sites bloqueiam a abertura dentro do app.</p>
+      <input type="url" id="ss-url" placeholder="https://exemplo.com" style="width:100%">
+      <div class="row" style="gap:8px;margin-top:12px;flex-wrap:wrap"><button class="btn" id="ss-novel">📖 Páginas da novel</button><span style="flex:1"></span><button class="btn ghost" id="ss-cancel">Cancelar</button><button class="btn primary" id="ss-open">Abrir ao lado</button></div>
+    </div>`;
+    $("#ss-close", m).onclick = fechar;
+    $("#ss-cancel", m).onclick = fechar;
+    $("#ss-novel", m).onclick = mostrarPaginasNovel;
+    $("#ss-open", m).onclick = () => abrirSite($("#ss-url", m).value.trim());
+    $("#ss-url", m).addEventListener("keydown", e => { if (e.key === "Enter") abrirSite(e.target.value.trim()); });
+    $("#ss-url", m).focus();
+  };
+  const mostrarPaginasNovel = () => {
+    const links = getNovelLinks().filter(l => l.tipo !== "divisor" && l.url);
+    m.innerHTML = `<div class="mbox" style="max-width:500px">
+      <div class="toprow" style="margin-bottom:12px"><h3>Páginas da novel</h3><button class="btn sm ghost" id="ss-close">✕</button></div>
+      ${links.length ? `<p class="muted" style="margin-top:0">Escolha uma página para abrir na segunda tela.</p><div style="display:flex;flex-direction:column;gap:7px;max-height:50vh;overflow:auto">${links.map((l,i) => `<button class="btn" data-ss-page="${i}" style="justify-content:flex-start">🌐 ${esc(l.nome || l.url)}${l.nome ? `<span class="faint" style="margin-left:8px;overflow:hidden;text-overflow:ellipsis">${esc(l.url)}</span>` : ""}</button>`).join("")}</div>` : `<p class="muted">Nenhuma página cadastrada. Configure os links em <b>Ajustes → Links da novel</b>.</p>`}
+      <div class="mact" style="margin-top:14px"><button class="btn ghost" id="ss-back">Voltar</button><button class="btn ghost" id="ss-cancel">Cancelar</button></div>
+    </div>`;
+    $("#ss-close", m).onclick = fechar;
+    $("#ss-cancel", m).onclick = fechar;
+    $("#ss-back", m).onclick = mostrarFormulario;
+    m.querySelectorAll("[data-ss-page]").forEach(b => b.onclick = () => {
+      const l = links[Number(b.dataset.ssPage)];
+      if (!l) return;
+      fechar();
+      addSplitTab({ nome: l.nome || "Página da novel", url: l.url, src: l.url });
+    });
+  };
+  mostrarFormulario();
 }
 
 function abrirSplitApp() {
@@ -5607,9 +6128,9 @@ function abrirSplitApp() {
     if (selVol === "mundo") {
       itens = (state.fichas || []).map(f => ({ nome: f.nome, sub: CATS[f.cat]?.nome || f.cat, html: `<h2>${esc(f.nome)}</h2><p>${esc(f.resumo || "")}</p><p>${esc(f.notas || "")}</p>` }));
     } else if (v) {
-      if (selCat === "capitulos") itens = (v.capitulos || []).map(c => ({ nome: c.titulo, sub: fmt(c.palavras || 0) + " pal.", url: c.url || (c.driveId ? `https://docs.google.com/document/d/${c.driveId}/edit` : ""), src: c.driveId ? docPreviewUrl(c.url, c.driveId, "application/vnd.google-apps.document") : "" }));
+      if (selCat === "capitulos") itens = (v.capitulos || []).map(c => ({ nome: c.titulo, sub: fmt(c.palavras || 0) + " pal.", url: c.url || (c.driveId ? `https://docs.google.com/document/d/${c.driveId}/edit` : ""), src: c.driveId ? docPreviewUrl(c.url, c.driveId, "application/vnd.google-apps.document") : "", driveId: c.driveId, mimeType: "application/vnd.google-apps.document", editUrl: c.driveId ? `https://docs.google.com/document/d/${c.driveId}/edit` : "" }));
       else if (selCat === "anexos") {
-        const walkA = (list, pref) => { for (const s of list) { for (const it of (s.itens || [])) itens.push({ nome: it.titulo, sub: pref + s.nome, url: it.url }); if (s.filhos?.length) walkA(s.filhos, pref + s.nome + " / "); } };
+        const walkA = (list, pref) => { for (const s of list) { for (const it of (s.itens || [])) itens.push({ nome: it.titulo, sub: pref + s.nome, url: it.url, driveId: it.driveId, mimeType: it.mimeType, editUrl: urlEditorPorMime(it.driveId, it.mimeType) || urlEditorGoogleDrive(it.url) }); if (s.filhos?.length) walkA(s.filhos, pref + s.nome + " / "); } };
         walkA(v.anexos || [], "");
       } else if (selCat === "fisica") {
         const walkF = (list, pref) => { for (const n of list) { for (const it of (n.itens || [])) itens.push({ nome: it.nome, sub: pref + n.nome, url: it.url, driveId: it.driveId }); if (n.filhos?.length) walkF(n.filhos, pref + n.nome + " / "); } };
@@ -5635,10 +6156,17 @@ function abrirSplitApp() {
     $("#sa-vol", m).onchange = e => { selVol = e.target.value; draw(); };
     if ($("#sa-cat", m)) $("#sa-cat", m).onchange = e => { selCat = e.target.value; draw(); };
     m.querySelectorAll("[data-sapick]").forEach(b => {
-      b.onclick = () => {
+      b.onclick = async () => {
         const it = itens[Number(b.dataset.sapick)];
         m.remove();
         if (!it) return;
+        if (it.driveId && !it.mimeType) {
+          try {
+            const token = await getDriveToken();
+            const metaRes = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(it.driveId)}?fields=id,name,mimeType,webViewLink`, { headers: { Authorization: "Bearer " + token } });
+            if (metaRes.ok) { const meta = await metaRes.json(); it.mimeType = meta.mimeType || ""; it.url = it.url || meta.webViewLink || ""; }
+          } catch (_) {}
+        }
         let src = it.src || "";
         let extUrl = it.url || "";
         if (!src && it.driveId) {
@@ -5652,7 +6180,9 @@ function abrirSplitApp() {
             ? (dm[1] === "document" ? `https://docs.google.com/document/d/${dm[2]}/edit?embedded=true` : `https://docs.google.com/${dm[1]}/d/${dm[2]}/preview`)
             : fm ? `https://drive.google.com/file/d/${fm[1]}/preview` : it.url;
         }
-        addSplitTab({ nome: it.nome, src, url: extUrl, html: it.html || "" });
+        const editUrl = it.editUrl || urlEditorPorMime(it.driveId, it.mimeType) || urlEditorGoogleDrive(it.url);
+        if (editUrl && (!src || src.startsWith("https://drive.google.com/file/"))) src = editUrl + "?embedded=true";
+        addSplitTab({ nome: it.nome, src, url: editUrl || extUrl, editUrl, driveId: it.driveId, mimeType: it.mimeType, html: it.html || "" });
       };
     });
   };
@@ -5709,7 +6239,8 @@ async function abrirSplitDriveBrowser() {
           const f = files.find(x => x.id === b.dataset.pick);
           m.remove();
           if (!f) return;
-          addSplitTab({ id: f.id, nome: f.name, url: docExternalUrl(f.webViewLink, f.id, f.mimeType), src: docPreviewUrl(f.webViewLink, f.id, f.mimeType) });
+          const editUrl = urlEditorPorMime(f.id, f.mimeType);
+          addSplitTab({ id: f.id, nome: f.name, driveId: f.id, mimeType: f.mimeType, editUrl, url: docExternalUrl(f.webViewLink, f.id, f.mimeType), src: docPreviewUrl(f.webViewLink, f.id, f.mimeType) });
         };
       });
     };
@@ -5909,7 +6440,8 @@ function renderSecondarySplitPane(extraStyle = "") {
   const tabs = getSplitTabs();
   const activeIdx = Math.max(0, Math.min(tabs.length - 1, Number(state.settings.splitActive) || 0));
   const active = tabs[activeIdx];
-  const extUrl = active ? (active.url || active.src || "") : "";
+  const extUrl = active ? urlGoogleContaApp(active.url || active.src || "") : "";
+  const editUrl = active ? (active.editUrl || urlEditorPorMime(active.driveId, active.mimeType) || urlEditorGoogleDrive(active.url || "")) : "";
   return `<div class="doc-pane" id="doc-pane-right" style="flex:1;${extraStyle}">
     <div class="split-tabs-bar">
       <div class="split-tabs-list">
@@ -5919,12 +6451,13 @@ function renderSecondarySplitPane(extraStyle = "") {
         </div>`).join("")}
         ${tabs.length < 10 ? `<button class="btn sm ghost" data-act="split-tab-add" title="Abrir nova guia (até 10)" style="padding:3px 8px;flex:none">+</button>` : ""}
       </div>
-      ${extUrl ? `<a class="btn sm ghost" href="${esc(extUrl)}" target="_blank" rel="noreferrer" title="Abrir esta guia em nova aba" style="padding:3px 8px;font-size:12px">Abrir em nova aba</a>` : ""}
+      ${active ? `<button class="btn sm ghost" data-act="split-tab-reload" title="Recarregar guia ativa" aria-label="Recarregar guia ativa" style="padding:3px 8px;font-size:16px">↻</button>` : ""}
+      ${editUrl ? `<a id="split-active-edit" class="btn sm primary" href="${esc(editUrl)}" target="_blank" rel="noreferrer" title="Editar no Google Docs">Editar</a>` : ""}
+      ${extUrl ? `<a id="split-active-open" class="btn sm ghost" href="${esc(extUrl)}" target="_blank" rel="noreferrer" title="Abrir esta guia em nova aba" style="padding:3px 8px;font-size:12px">Abrir em nova aba</a>` : ""}
       <button class="btn sm ghost" data-act="split-close" title="Fechar divisão" style="padding:3px 8px">✕</button>
     </div>
     ${!active ? `<div style="flex:1;display:grid;place-items:center;background:var(--bg);color:var(--muted);padding:24px;text-align:center"><div><p>Nenhuma guia aberta.</p><button class="btn sm primary" data-act="split-tab-add">+ Abrir arquivo</button></div></div>`
-      : active.html ? `<div style="flex:1;overflow-y:auto;padding:18px;background:var(--bg);color:var(--text);font-size:13px;line-height:1.6">${active.html}</div>`
-      : `<iframe src="${esc((active.src || "").replace(/^(https:\/\/docs\.google\.com\/document\/d\/[^/]+)\/preview.*$/, "$1/edit?embedded=true"))}" style="flex:1;width:100%;border:0"></iframe>`}
+      : tabs.map((t, i) => `<div data-split-content="${i}" style="${i === activeIdx ? "display:flex" : "display:none"};flex:1;min-height:0;overflow:hidden">${t.html ? `<div style="flex:1;overflow-y:auto;padding:18px;background:var(--bg);color:var(--text);font-size:13px;line-height:1.6">${t.html}</div>` : `<iframe src="${esc(urlGoogleContaApp((t.src || "").replace(/^(https:\/\/docs\.google\.com\/document\/d\/[^/]+)\/preview.*$/, "$1/edit?embedded=true")))}" style="flex:1;width:100%;height:100%;border:0"></iframe>`}</div>`).join("")}
   </div>`;
 }
 function renderDocSplitBox(leftDriveId, splitOpen) {
@@ -5933,7 +6466,7 @@ function renderDocSplitBox(leftDriveId, splitOpen) {
   return `<div class="doc-split-box" id="doc-split-box" style="width:${wPct}%">
     <div class="split-edge" data-edge="left" title="Arraste para ajustar a largura da tela"></div>
     <div class="doc-pane" id="doc-pane-left" style="flex:${splitOpen ? `0 0 calc(${ratio}% - 13px)` : "1"}">
-      <iframe src="https://docs.google.com/document/d/${esc(leftDriveId)}/edit?embedded=true" style="width:100%;height:100%;border:0"></iframe>
+      <iframe src="${esc(urlGoogleContaApp(`https://docs.google.com/document/d/${leftDriveId}/edit?embedded=true`))}" style="width:100%;height:100%;border:0"></iframe>
     </div>
     ${splitOpen ? `<div class="split-resizer" id="doc-split-resizer" title="Arraste para redimensionar (duplo clique para 50/50)"></div>
     ${renderSecondarySplitPane()}` : ""}
@@ -5944,7 +6477,8 @@ function bindDocSplitResizers() {
   const box = $("#doc-split-box"); if (!box) return;
   const resizer = $("#doc-split-resizer", box);
   const leftPane = $("#doc-pane-left", box);
-  if (resizer && leftPane) {
+  if (resizer && leftPane && !resizer.dataset.splitBound) {
+    resizer.dataset.splitBound = "1";
     resizer.addEventListener("pointerdown", e => {
       e.preventDefault();
       resizer.setPointerCapture(e.pointerId);
@@ -5979,6 +6513,8 @@ function bindDocSplitResizers() {
     });
   }
   box.querySelectorAll(".split-edge").forEach(edge => {
+    if (edge.dataset.splitBound) return;
+    edge.dataset.splitBound = "1";
     edge.addEventListener("pointerdown", e => {
       e.preventDefault();
       edge.setPointerCapture(e.pointerId);
@@ -6024,9 +6560,10 @@ function vEscrever() {
       ${hasNext ? `<button class="btn sm ghost" data-act="doc-next">Próximo →</button>` : isLast ? `<button class="btn sm primary" data-act="doc-novo">+ Novo capítulo</button>` : ""}
       <button class="icon-btn" data-act="esc-foco" title="Modo foco (Esc para sair)">${ICON.focus}</button>
       <button class="btn sm ${SPLIT_OPEN ? "primary" : "ghost"}" data-act="doc-split">${SPLIT_OPEN ? "◫ Fechar divisão" : "◫ Dividir editor"}</button>
+      <button class="btn sm ghost" data-act="dividir-link-editor" data-vol="${DOC_VIEW.volId}">Dividir a partir de link</button>
       <button class="btn sm ghost" data-act="doc-copiar-pub" title="Copiar para publicação">📋</button>
       <button class="btn sm ghost" data-act="doc-prev-pub" title="Pré-visualizar HTML de publicação">👁</button>
-      <a class="btn sm ghost" href="${esc(DOC_VIEW.url)}" target="_blank" rel="noreferrer">Abrir em nova aba</a>
+      <a class="btn sm ghost" href="${esc(urlGoogleContaApp(DOC_VIEW.url))}" target="_blank" rel="noreferrer">Abrir em nova aba</a>
     </div>
     ${renderDocSplitBox(DOC_VIEW.driveId, SPLIT_OPEN)}`;
   }
@@ -6059,7 +6596,7 @@ function vEscrever() {
       <div class="grow"></div>
       <button class="icon-btn" data-act="esc-foco" title="Modo foco (Esc para sair)">${ICON.focus}</button>
       <button class="btn sm ${SPLIT_OPEN ? "primary" : "ghost"}" data-act="doc-split">${SPLIT_OPEN ? "◫ Fechar divisão" : "◫ Dividir editor"}</button>
-      <a class="btn sm ghost" href="${esc(r.url)}" target="_blank" rel="noreferrer">Abrir em nova aba</a>
+      <a class="btn sm ghost" href="${esc(urlGoogleContaApp(r.url))}" target="_blank" rel="noreferrer">Abrir em nova aba</a>
       <button class="btn sm" data-act="esc-salvar-rasc">Salvar rascunho</button>
       <button class="btn sm primary" data-act="esc-pub-drive">${ICON.send} Salvar para publicação</button>
     </div>
@@ -6583,7 +7120,7 @@ function importar() {
     try {
       const j = JSON.parse(await inp.files[0].text()); if (!["atelie", "atelie-meter"].includes(j.app) || !j.state) throw new Error("arquivo não é um backup do Ateliê");
       modal(`<h2>Importar backup?</h2><p class="muted">O conteúdo atual será substituído pelo backup de ${new Date(j.exportado).toLocaleString("pt-BR")}.</p>`, [["Cancelar"], ["Substituir", "primary", () => {
-        const mus = state.musicas; state = Object.assign(novoEstado(), j.state); if (!j.state.grupos) delete state.grupos; migrar();
+        const mus = state.musicas; state = Object.assign(novoEstado(), j.state); if (!j.state.grupos) delete state.grupos; migrar(); registrarRestauracaoEstado(state);
         for (const k of ["escritaApp"]) state[k] = state[k] || {}; state.rascunhos = state.rascunhos || []; state.copias = state.copias || []; state.musicas = mus; MUNDO.attr = {}; MUNDO.gerenciar = false; save(); render(); toast("Backup importado.");
       }]]);
     } catch (e) { toast("Não consegui importar: " + e.message, true); }
@@ -6846,6 +7383,7 @@ function abrirMoverAnexoModal({ volId, aba, secId, itemIdx }) {
       } else {
         dNode.itens.push({ id: it.id || ("it_" + Date.now().toString(36)), titulo: itemName, url: it.url || "", nota: it.nota || "", driveId, tamanho: it.tamanho ?? null, modificado: it.modificado || "" });
       }
+      desmarcarExcluido(it.id, it.driveId, it.url, driveId);
       save(); m.remove(); render(); toast(`Anexo movido para "${dNode.nome}"!`);
     } catch (err) { toast((err && err.message) || "Erro ao mover anexo.", true); }
   };
@@ -7030,17 +7568,25 @@ const ACT = {
   "doc-novo": () => { const vid = DOC_VIEW?.volId; DOC_VIEW = null; criarRascunhoDrive(vid); },
   "doc-split": () => toggleSplitPane(),
   "tog-split": () => toggleSplitPane(),
-  "split-close": () => { SPLIT_OPEN = false; render(); },
-  "split-tab": (a, e) => { if (e?.target?.closest(".split-tab-x")) return; state.settings.splitActive = Number(a.dataset.idx) || 0; save(); render(); },
+  "split-close": () => { SPLIT_OPEN = false; if (!atualizarDivisaoSemRecarregar()) render(); },
+  "split-tab": (a, e) => { if (e?.target?.closest(".split-tab-x")) return; const idx = Number(a.dataset.idx) || 0; if (!ativarGuiaSecundaria(idx) && (state.settings.splitActive = idx, !atualizarDivisaoSemRecarregar())) render(); },
+  "split-tab-reload": () => {
+    const pane = $("#doc-pane-right");
+    const idx = Number(state.settings.splitActive) || 0;
+    const frame = pane?.querySelector(`[data-split-content="${idx}"] iframe`);
+    if (frame) { frame.src = frame.src; return; }
+    const tab = getActiveSplitTab();
+    if (tab?.html) { const content = pane?.querySelector(`[data-split-content="${idx}"] > div`); if (content) content.innerHTML = tab.html; }
+  },
   "split-tab-close": (a, e) => {
     e?.stopPropagation?.();
     const tabs = getSplitTabs();
     const idx = Number(a.dataset.idx);
     if (idx < 0 || idx >= tabs.length) return;
     tabs.splice(idx, 1);
-    if (!tabs.length) { state.settings.splitActive = 0; SPLIT_OPEN = false; }
+    if (!tabs.length) state.settings.splitActive = 0;
     else if ((state.settings.splitActive || 0) >= tabs.length) state.settings.splitActive = tabs.length - 1;
-    save(); render();
+    save(); if (!atualizarDivisaoSemRecarregar()) render();
   },
   "split-tab-add": () => abrirSplitDrive(true),
   "doc-fechar": () => { DOC_VIEW = null; SPLIT_OPEN = false; rota = "biblioteca"; render(); },
@@ -7200,13 +7746,15 @@ const ACT = {
   "vol-esc": a => { rota = "escrever"; const r = rascAtual(); if (r) r.volumeId = a.dataset.id; render(); },
   "vol-docs": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) abrirSeletorDrive(v); },
   "vol-import": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) abrirImportarManuscritoModal(v); },
+  "vol-dividir-link": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) dividirLinkDrive(v); },
+  "dividir-link-editor": a => { const v = getVolumes().find(x => x.id === a.dataset.vol); if (v) dividirLinkDrive(v); },
   "vol-dividir-full": a => {
     const v = getVolumes().find(x => x.id === a.dataset.id);
     if (!v?.arquivoFull?.driveId) return;
     if ((v.capitulos || []).length) { toast("Só é possível dividir quando não há capítulos registrados.", true); return; }
     lerManuscritoDrivePorId(v, v.arquivoFull.driveId, true);
   },
-  "vol-del-full": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v && confirm("Desvincular o arquivo completo deste volume?")) { marcarExcluido("full:" + v.id); delete v.arquivoFull; save(); render(); } },
+  "vol-del-full": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v && confirm("Desvincular o arquivo completo deste volume?")) { marcarExcluido("full:" + v.id, ...(v.arquivoFull?.driveId ? ["cap:" + v.arquivoFull.driveId.replace(/_\d+$/, "")] : [])); delete v.arquivoFull; save(); render(); } },
   "vol-abrir-rasc": a => { state.rascAtual = a.dataset.id; rota = "escrever"; render(); },
   "vol-copy-anx": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) copiarAnexosForaDaPasta(v); },
   "anx-secao": a => { const nome = prompt("Nome da seção:"); if (!nome) return; const v = getVolumes().find(x => x.id === a.dataset.id); if (!v) return; v.anexos = v.anexos || []; v.anexos.push({ id: "sec_" + Date.now().toString(36), nome: nome.trim(), criarPasta: true, itens: [], filhos: [] }); save(); render(); },
@@ -7252,7 +7800,9 @@ const ACT = {
           const liveS = findAnexoNode(liveV?.anexos || [], a.dataset.sec) || s;
           liveS.itens = liveS.itens || [];
           const url = finalId === f.id ? (f.webViewLink || "https://drive.google.com/file/d/" + finalId + "/view") : ("https://drive.google.com/file/d/" + finalId + "/view");
-          liveS.itens.push({ id: "it_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), titulo: f.name, driveId: finalId, url, nota: "", tamanho: f.size != null ? Number(f.size) : null, modificado: f.modifiedTime || "", ...(acao === "keep" ? { manterRef: true } : {}) });
+          const novoId = "it_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+          desmarcarExcluido(novoId, finalId, url);
+          liveS.itens.push({ id: novoId, titulo: f.name, driveId: finalId, url, mimeType: f.mimeType || "", nota: "", tamanho: f.size != null ? Number(f.size) : null, modificado: f.modifiedTime || "", ...(acao === "keep" ? { manterRef: true } : {}) });
           save(); render();
           toast(acao === "move" ? "Anexo movido e vinculado!" : acao === "copy" ? "Anexo copiado e vinculado!" : "Anexo vinculado!");
         } catch (err) { toast((err && err.message) || "Erro ao vincular anexo.", true); }
@@ -7275,7 +7825,9 @@ const ACT = {
           url = upMeta.url;
         }
         s.itens = s.itens || [];
-        s.itens.push({ id: "it_" + Date.now().toString(36), titulo: titulo || file.name, url, nota, tamanho: upMeta?.tamanho ?? null, modificado: upMeta?.modificado || "" });
+        const novoId = "it_" + Date.now().toString(36);
+        desmarcarExcluido(novoId, upMeta?.driveId, url);
+        s.itens.push({ id: novoId, titulo: titulo || file.name, url, driveId: upMeta?.driveId, nota, tamanho: upMeta?.tamanho ?? null, modificado: upMeta?.modificado || "" });
         save(); m.remove(); render();
         toast(file ? "Anexo enviado para o Drive e salvo!" : "Anexo salvo.");
       } catch (err) {
@@ -7332,7 +7884,9 @@ const ACT = {
         const liveNode = findFisicaNode(ensureFisica(liveV), a.dataset.id) || node;
         liveNode.itens = liveNode.itens || [];
         const url = finalId === f.id ? (f.webViewLink || "https://drive.google.com/file/d/" + finalId + "/view") : ("https://drive.google.com/file/d/" + finalId + "/view");
-        liveNode.itens.push({ id: "fi_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), nome: f.name, driveId: finalId, url, tamanho: f.size != null ? Number(f.size) : null, modificado: f.modifiedTime || "", ...(acao === "keep" ? { manterRef: true } : {}) });
+        const novoId = "fi_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+        desmarcarExcluido(novoId, finalId, url);
+        liveNode.itens.push({ id: novoId, nome: f.name, driveId: finalId, url, tamanho: f.size != null ? Number(f.size) : null, modificado: f.modifiedTime || "", ...(acao === "keep" ? { manterRef: true } : {}) });
         liveNode.concluido = true;
         FIS_OPEN[liveNode.id] = true;
         recalcularConcluidosFisica(ensureFisica(liveV));
@@ -7404,7 +7958,30 @@ const ACT = {
     keys.forEach(k => { CAP_SEL[k] = !allSel; });
     render();
   },
-  "cap-pub-one": a => {
+  "cap-ordenar-full": async a => {
+    const v = getVolumes().find(x => x.id === a.dataset.id);
+    if (!v || (v.capitulos || []).length < 2) { toast("É preciso ter pelo menos dois capítulos neste volume.", true); return; }
+    let arquivoLocal = null;
+    try {
+      // Sem arquivo completo vinculado, a ordem vem de um .docx escolhido na hora.
+      if (!v.arquivoFull?.driveId) {
+        arquivoLocal = await pegarArquivoDocx();
+        if (!arquivoLocal) return;
+      }
+      mostrarLoading(arquivoLocal ? "Lendo a ordem dos capítulos no .docx…" : "Lendo a ordem dos capítulos no arquivo completo…", 15);
+      const refs = await titulosDoArquivoCompleto(v, arquivoLocal);
+      if (!refs.length) throw new Error("Não encontrei títulos de capítulo no arquivo completo. A ordem não foi alterada.");
+      const { ordem, encontrados } = ordenarCapitulosPelaReferencia(v.capitulos, refs);
+      if (!ordem.some((x, i) => x !== i)) { esconderLoading(); toast("A ordem já está igual à do arquivo completo."); return; }
+      v.capitulos = ordem.map(i => v.capitulos[i]);
+      save(); esconderLoading(); render();
+      const faltando = v.capitulos.length - encontrados;
+      toast(`${encontrados} de ${v.capitulos.length} capítulo(s) reordenado(s) conforme o arquivo completo.${faltando ? ` ${faltando} não encontrado(s) no arquivo ficaram no fim.` : ""}`);
+    } catch (err) {
+      esconderLoading();
+      toast((err && err.message) || "Não foi possível reordenar os capítulos.", true);
+    }
+  },  "cap-pub-one": a => {
     const v = getVolumes().find(x => x.id === a.dataset.vol); const idx = Number(a.dataset.idx); const c = v?.capitulos?.[idx]; if (!c) return;
     const origens = getOrigens(); const capId = c.rascId || (v.id + "_" + idx);
     state.publicados = state.publicados || {};
@@ -7799,7 +8376,7 @@ const ACT = {
   },
   "mundo-scan": () => varrerCapitulosMundo(),
   "desvincular": () => { if (confirm("Desvincular este projeto do navegador? Seus dados no Google Drive não serão apagados.")) { state.obra = null; save(); render(); toast("Projeto desvinculado."); } },
-  "onboard-test": () => { state.settings.forceOnboarding = true; save(); render(); },
+  "onboard-test": () => { ONBOARD_PREVIEW_ONLY = !!state.settings.onboardingDone; state.settings.forceOnboarding = true; save(); render(); },
   "pub-add-orig": () => { const origs = getOrigens(); origs.push({ id: "orig_" + Date.now().toString(36), nome: "Nova origem", dias: [] }); save(); render(); },
   "pub-del-orig": a => { const cfg = pubCfg(); cfg.origens = getOrigens().filter(o => o.id !== a.dataset.id); save(); render(); },
   "orig-dia": a => { const o = getOrigens().find(x => x.id === a.dataset.id); if (!o) return; o.dias = o.dias || []; const d = Number(a.dataset.d); const i = o.dias.indexOf(d); if (i >= 0) o.dias.splice(i, 1); else o.dias.push(d); save(); render(); },
@@ -8651,18 +9228,23 @@ window.addEventListener("resize", () => { if (rota === "mapas") aplicarT(); });
   try {
     await DB.open();
     state = await DB.get("kv", "state");
-    if (!state) { state = novoEstado(); await DB.set("kv", "state", state); }
+    const estadoLocalExistia = !!state;
+    if (!state) { state = novoEstado(); DRIVE_RESTORE_REQUIRED = true; await DB.set("kv", "state", state); }
     const base = novoEstado(); state.settings = Object.assign(base.settings, state.settings || {});
     if (!state.settings.gasUrl) state.settings.gasUrl = DEFAULT_GAS_URL;
     for (const k of ["projetos", "manual", "sprints", "pins", "escritaApp"]) state[k] = state[k] || {};
     state.rascunhos = state.rascunhos || []; state.copias = state.copias || [];
     state.musicas = state.musicas || [];
+    if (estadoLocalExistia && !estadoTemConteudoDeTrabalho(state)) {
+      const syncConfirmado = Number(localStorage.getItem("atelie_drive_sync_ok_at") || 0);
+      DRIVE_RESTORE_REQUIRED = !syncConfirmado || syncConfirmado !== Number(state._syncedAt || 0);
+    }
     if (migrar()) await DB.set("kv", "state", state);
     pubCfg();
     for (const m of state.mapas) if (m.blob) { const b = await DB.get("blobs", "map:" + m.id); if (b) MAPA.urls[m.id] = URL.createObjectURL(b); }
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => { });
   } catch (e) {
-    console.error(e); state = novoEstado(); migrar();
+    console.error(e); state = novoEstado(); DRIVE_RESTORE_REQUIRED = true; migrar();
     setTimeout(() => toast("Este navegador bloqueou o armazenamento: as mudanças não serão salvas. Abra no Chrome ou Edge.", true), 500);
   }
   render(); desenharPlayer(); bkIniciar();
