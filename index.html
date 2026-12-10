@@ -346,8 +346,8 @@ body.reader-mode .side,body.reader-mode .tog-side,body.reader-mode .tog-split,bo
 body.reader-mode .player{grid-column:1!important}
 body.reader-mode #main{padding:10px 16px 14px!important}
 body.reader-mode .wrap{max-width:100%!important;width:100%!important}
-body.auth-lock .side,body.auth-lock .player,body.auth-lock .tog-side,body.auth-lock .tog-split,body.auth-lock .tog-player,body.auth-lock .shimeji{display:none!important}
-body.auth-lock{grid-template-columns:1fr!important;grid-template-rows:1fr!important}
+body.auth-lock #main,body.auth-lock .side,body.auth-lock .player,body.auth-lock .tog-side,body.auth-lock .tog-split,body.auth-lock .tog-player,body.auth-lock .shimeji{display:none!important}
+body.auth-lock{grid-template-columns:1fr!important;grid-template-rows:1fr!important;background:radial-gradient(circle at 50% 34%,#211a16 0%,#140e11 44%,#09070a 82%)!important}
 .rd-frame-box{height:calc(100vh - 126px);height:calc(100dvh - 126px);border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fff}
 @media (max-width:768px){
   body.reader-mode #main{padding:6px 8px 10px!important}
@@ -1604,6 +1604,13 @@ function normalizarParaOrdem(s) {
   return String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
     .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
+function desmarcarCortesJaExistentes(vol, cuts) {
+  const existentes = new Set((vol?.capitulos || []).map(c => normalizarParaOrdem(c.titulo)).filter(Boolean));
+  for (const corte of cuts || []) {
+    const titulo = normalizarParaOrdem(corte.titulo);
+    if (corte.incluir && titulo && existentes.has(titulo)) { corte.incluir = false; corte.jaExiste = true; }
+  }
+}
 /* "Capítulo 12 — X", "Cap. 3" e "12Título" (título quebrado em duas linhas) valem 12, 3 e 12 */
 function numeroDoTitulo(s) {
   const m = normalizarParaOrdem(s).match(/^(?:cap(?:itulo)?|chapter)?\s*(\d{1,4})(?=\s|$|\p{L})/u);
@@ -1645,6 +1652,49 @@ function ordenarCapitulosPelaReferencia(capitulos, referencias) {
     return ka === kb ? a - b : ka - kb;
   });
   return { ordem, encontrados: chaves.filter(k => k >= 0).length, referencias: refs.length };
+}
+async function pegarArquivoDocx() {
+  if (window.showOpenFilePicker) {
+    try {
+      const [handle] = await showOpenFilePicker({ types: [{ description: "Documento do Word", accept: { "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"] } }] });
+      return await handle.getFile();
+    } catch (e) { if (e.name === "AbortError") return null; console.warn(e); }
+  }
+  return new Promise(resolve => {
+    const input = document.createElement("input"); input.type = "file"; input.accept = ".docx";
+    input.onchange = () => resolve((input.files && input.files[0]) || null);
+    input.click();
+  });
+}
+async function titulosDoArquivoCompleto(vol, arquivoLocal) {
+  const lerDocx = async bytes => {
+    const ents = abrirZip(bytes);
+    const ent = ents.find(e => e.nome === "word/document.xml");
+    if (!ent) throw new Error("Não encontrei o texto dentro do arquivo completo.");
+    return titulosXml(new TextDecoder("utf-8").decode(await lerEntrada(ent))).map(t => t.titulo);
+  };
+  if (arquivoLocal) return lerDocx(new Uint8Array(await arquivoLocal.arrayBuffer()));
+  const full = getManuscritosFull(vol).at(-1);
+  if (!full?.driveId) return [];
+  const token = await getDriveToken();
+  const id = String(full.driveId).replace(/_\d+$/, "");
+  const base = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}`;
+  const metaRes = await fetch(`${base}?fields=id,name,mimeType`, { headers: { Authorization: "Bearer " + token } });
+  if (!metaRes.ok) throw await lerErroDriveResposta(metaRes, "Não foi possível ler o arquivo completo no Drive");
+  const meta = await metaRes.json();
+  const isDocx = meta.mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || /\.docx$/i.test(meta.name || "");
+  if (isDocx) {
+    const dl = await fetch(`${base}?alt=media`, { headers: { Authorization: "Bearer " + token } });
+    if (!dl.ok) throw await lerErroDriveResposta(dl, "Não foi possível baixar o arquivo completo");
+    return lerDocx(new Uint8Array(await dl.blob().then(b => b.arrayBuffer())));
+  }
+  const exp = await fetch(`${base}/export?mimeType=application/vnd.openxmlformats-officedocument.wordprocessingml.document`, { headers: { Authorization: "Bearer " + token } });
+  if (exp.ok) return lerDocx(new Uint8Array(await exp.blob().then(b => b.arrayBuffer())));
+  const erro = await lerErroDriveResposta(exp, "Não foi possível exportar o arquivo completo");
+  if (!(erro.driveReasons || []).includes("exportSizeLimitExceeded")) throw erro;
+  const txt = await fetch(`${base}/export?mimeType=text/plain`, { headers: { Authorization: "Bearer " + token } });
+  if (!txt.ok) throw await lerErroDriveResposta(txt, "Não foi possível ler o arquivo completo em texto");
+  return titulosDoTextoPlano(await txt.text());
 }
 function sectPrFinalDoCorpo(bodyInner) {
   const m = bodyInner.match(/<w:sectPr\b(?:(?!<\/w:sectPr>|<\/w:p>)[\s\S])*<\/w:sectPr>\s*$/);
@@ -1762,6 +1812,7 @@ function abrirPreAnaliseDivisaoModal(vol, cuts, xml) {
           </div>
           <div class="muted" style="font-size:12px;margin-top:6px;line-height:1.4">
             <div><strong>Início:</strong> ${esc(c.startSnippet)}</div>
+            ${c.jaExiste ? `<div style="color:var(--gold)"><strong>Já existe capítulo com este título; desmarcado para evitar duplicação.</strong></div>` : ""}
             ${c.endSnippet ? `<div><strong>Fim:</strong> …${esc(c.endSnippet)}</div>` : ""}
           </div>
         </div>
@@ -1917,9 +1968,9 @@ function pedirDocxLocalGrande(nome, prog) {
   });
 }
 
-async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
+async function lerManuscritoDrivePorId(vol, id, forceSplit = false, forceMode = null) {
   let criadosNestaImportacao = 0;
-  let modo = forceSplit ? "split" : null;
+  let modo = forceMode || (forceSplit ? "split" : null);
   const acao = forceSplit ? "keep" : await perguntarMoverDrive(vol.nome || "Volume");
   if (acao === "cancel") return;
   const prog = document.createElement("div"); prog.className = "modal"; prog.dataset.locked = "1";
@@ -1954,12 +2005,19 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
       const fullFolderId = await ensureDriveFolder("Completo", capsFolderId, token);
       const finalId = await aplicarAcaoDrive(acao, id, fullFolderId, token);
       const isDocxFull = meta.mimeType === "application/vnd.openxmlformats-officedocument.wordprocessingml.document" || /\.docx$/i.test(meta.name || "");
-      vol.arquivoFull = {
+      const fullNovo = {
+        id: "full_" + finalId,
         driveId: finalId,
         url: isDocxFull ? (meta.webViewLink || `https://drive.google.com/file/d/${finalId}/view`) : `https://docs.google.com/document/d/${finalId}/edit`,
         nome: meta.name || "Arquivo completo"
       };
-      desmarcarExcluido("full:" + vol.id);
+      const fulls = getManuscritosFull(vol);
+      const ixFull = fulls.findIndex(f => f.driveId === finalId);
+      if (ixFull >= 0) fulls[ixFull] = { ...fulls[ixFull], ...fullNovo };
+      else fulls.push(fullNovo);
+      vol.arquivosFull = fulls;
+      vol.arquivoFull = fulls.at(-1) || null;
+      desmarcarExcluido("full:" + finalId.replace(/_\d+$/, ""));
       prog.remove(); save(); render();
       toast("Arquivo completo (Full) vinculado ao volume!");
       return;
@@ -2035,6 +2093,7 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
         const { xmlHead, xmlTail, cuts } = parseDocxForSplit(xml, curTitle);
 
         prog.style.display = "none";
+        desmarcarCortesJaExistentes(vol, cuts);
         const aprovados = await abrirPreAnaliseDivisaoModal(vol, cuts, xml);
         if (!aprovados || !aprovados.length) {
           prog.remove();
@@ -2288,6 +2347,7 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
         };
       });
       prog.style.display = "none";
+      desmarcarCortesJaExistentes(vol, fallbackCuts);
       const aprovadosFb = await abrirPreAnaliseDivisaoModal(vol, fallbackCuts, null);
       if (!aprovadosFb || !aprovadosFb.length) {
         prog.remove();
@@ -2324,7 +2384,7 @@ async function lerManuscritoDrivePorId(vol, id, forceSplit = false) {
   }
 }
 
-async function abrirSeletorDrive(vol) {
+async function abrirSeletorDrive(vol, forceMode = null) {
   let token;
   try { token = await getDriveToken(); } catch (e) { toast((e && e.message) || "Conecte ao Google Drive.", true); return; }
   const stack = [{ id: "root", nome: "Meu Drive" }];
@@ -2339,7 +2399,7 @@ async function abrirSeletorDrive(vol) {
       <div class="row" style="gap:8px;margin-bottom:10px;align-items:center">
         ${stack.length > 1 ? `<button class="btn sm ghost" id="drv-back">← Voltar</button>` : ""}
         <b style="font-size:13px">${esc(cur.nome)}</b>
-        ${cur.id !== "root" ? `<button class="btn sm primary" id="drv-pick-folder" style="margin-left:auto">Usar esta pasta</button>` : ""}
+        ${cur.id !== "root" && !forceMode ? `<button class="btn sm primary" id="drv-pick-folder" style="margin-left:auto">Usar esta pasta</button>` : ""}
       </div>
       <input type="search" id="drv-q" value="${esc(searchQ)}" placeholder="Buscar arquivo ou pasta no Drive…" style="width:100%;margin-bottom:8px">
       <div class="row" style="gap:8px;margin-bottom:10px">
@@ -2354,7 +2414,7 @@ async function abrirSeletorDrive(vol) {
     $("#drv-url-go", m).onclick = () => {
       const p = extractDriveId($("#drv-url", m).value);
       if (!p) { toast("Link do Drive/Docs inválido.", true); return; }
-      m.remove(); lerManuscritoDrivePorId(vol, p.id);
+      m.remove(); lerManuscritoDrivePorId(vol, p.id, false, forceMode);
     };
     const qInp = $("#drv-q", m);
     let tm = null;
@@ -2365,12 +2425,12 @@ async function abrirSeletorDrive(vol) {
         const isF = f.mimeType === "application/vnd.google-apps.folder";
         return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg2)">
           <span style="flex:1;font-size:13px">${isF ? "📁" : "📄"} ${esc(f.name)}</span>
-          ${isF ? `<button class="btn sm ghost" data-enter="${f.id}" data-nome="${esc(f.name)}">Abrir</button><button class="btn sm" data-pick="${f.id}">Usar pasta</button>`
+          ${isF ? `<button class="btn sm ghost" data-enter="${f.id}" data-nome="${esc(f.name)}">Abrir</button>${!forceMode ? `<button class="btn sm" data-pick="${f.id}">Usar pasta</button>` : ""}`
                 : `<button class="btn sm primary" data-pick="${f.id}">Selecionar</button>`}
         </div>`;
       }).join("");
       listEl.querySelectorAll("[data-enter]").forEach(b => { b.onclick = () => { stack.push({ id: b.dataset.enter, nome: b.dataset.nome }); LAST_DRIVE_STACK = stack.map(x => ({ ...x })); searchQ = ""; loadFolder(); }; });
-      listEl.querySelectorAll("[data-pick]").forEach(b => { b.onclick = () => { m.remove(); lerManuscritoDrivePorId(vol, b.dataset.pick); }; });
+      listEl.querySelectorAll("[data-pick]").forEach(b => { b.onclick = () => { m.remove(); lerManuscritoDrivePorId(vol, b.dataset.pick, false, forceMode); }; });
     };
     const fetchList = async () => {
       const mimeCond = "(mimeType='application/vnd.google-apps.folder' or mimeType='application/vnd.google-apps.document' or mimeType='application/vnd.openxmlformats-officedocument.wordprocessingml.document')";
@@ -2394,15 +2454,18 @@ function abrirImportarManuscritoModal(vol) {
   const m = document.createElement("div"); m.className = "modal";
   m.innerHTML = `<div class="mbox" style="max-width:440px">
     <div class="toprow" style="margin-bottom:10px"><h3>Importar manuscrito</h3><button class="btn sm ghost" id="im-close">✕</button></div>
-    <p class="muted" style="line-height:1.5;margin-top:0">Escolha de onde deseja importar os capítulos para <b>${esc(vol.nome)}</b>:</p>
+    <p class="muted" style="line-height:1.5;margin-top:0">Escolha o tipo de importação para <b>${esc(vol.nome)}</b>:</p>
     <div style="display:flex;flex-direction:column;gap:10px;margin-top:14px">
-      <button class="btn primary" id="im-drive" style="justify-content:center">📁 Selecionar no Google Drive</button>
-      <button class="btn" id="im-docx" style="justify-content:center">📄 Escolher arquivo .docx do computador</button><button class="btn" id="im-link" style="justify-content:center">🔗 Dividir a partir de link</button>
+      <button class="btn primary" id="im-drive" style="justify-content:center">📄 Importar capítulo(s) do Google Drive</button>
+      <button class="btn" id="im-docx" style="justify-content:center">📄 Importar capítulo(s) de arquivo .docx</button>
+      <button class="btn" id="im-link" style="justify-content:center">🔗 Dividir capítulos a partir de link</button>
+      <button class="btn" id="im-full" style="justify-content:center">📚 Importar manuscrito Full do Google Drive</button>
     </div>
   </div>`;
   document.body.appendChild(m);
   $("#im-close", m).onclick = () => m.remove();
   $("#im-drive", m).onclick = () => { m.remove(); abrirSeletorDrive(vol); };
+  $("#im-full", m).onclick = () => { m.remove(); abrirSeletorDrive(vol, "full"); };
   $("#im-link", m).onclick = () => { m.remove(); dividirLinkDrive(vol); };
   $("#im-docx", m).onclick = () => { m.remove(); ACT.atualizar(); };
 }
@@ -2412,7 +2475,7 @@ async function lerManuscritoDrive(vol) {
 }
 
 async function dividirLinkDrive(vol) {
-  if (!vol || (vol.capitulos || []).length) { toast("Remova os capítulos existentes antes de dividir novamente.", true); return; }
+  if (!vol) return;
   const raw = prompt("Cole o link do arquivo ou da pasta do Google Drive:");
   if (!raw || !raw.trim()) return;
   const ref = extractDriveId(raw.trim());
@@ -2495,7 +2558,7 @@ function desmarcarExcluido(...keys) {
 function registrarRestauracaoEstado(s) {
   for (const v of (s?.volumes || [])) {
     desmarcarExcluido("vol:" + v.id);
-    if (v.arquivoFull?.driveId) desmarcarExcluido("full:" + v.id);
+    for (const full of getManuscritosFull(v)) desmarcarExcluido("full:" + full.driveId.replace(/_\d+$/, ""));
     for (const c of (v.capitulos || [])) {
       if (c.driveId) desmarcarExcluido("cap:" + c.driveId.replace(/_\d+$/, ""));
       if (c.rascId) desmarcarExcluido("rasc:" + c.rascId);
@@ -2581,17 +2644,16 @@ function mesclarEstadoDrive(loc, rem, remoteTs) {
     const mergedAnx = mesclarArvoreSecoes(cur.anexos, v.anexos, "anx", delMap, remoteNewer);
     const mergedFis = mesclarArvoreSecoes(cur.fisica, v.fisica, "fis", delMap, remoteNewer);
     const mergedPend = mesclarArvoreSecoes(cur.pendSecoes, v.pendSecoes, "pend", delMap, remoteNewer);
+    const mergedFulls = mesclarListaPorChave(getManuscritosFull(cur), getManuscritosFull(v), f => f.driveId ? ("full:" + f.driveId.replace(/_\d+$/, "")) : "", delMap, remoteNewer);
     const winner = (isRemote && remoteNewer) || (!isRemote && !remoteNewer) ? v : cur;
-    const candidateFull = winner.arquivoFull || cur.arquivoFull || v.arquivoFull;
-    const mergedFull = !delMap["full:" + v.id] ? candidateFull : undefined;
     const updated = Object.assign({}, cur, winner, {
       capitulos: mergedCaps,
       anexos: mergedAnx,
       fisica: mergedFis,
       pendSecoes: mergedPend
     });
-    if (mergedFull) updated.arquivoFull = mergedFull;
-    else delete updated.arquivoFull;
+    updated.arquivosFull = mergedFulls;
+    updated.arquivoFull = mergedFulls.at(-1) || null;
     volMap.set(v.id, updated);
   };
 
@@ -2681,11 +2743,16 @@ async function sincronizarDrive() {
       await backfillAnexosMeta(v.fisica || [], token);
       await copiarPendentesVolumeSilencioso(v, token);
 
-      // Remove capítulos/arquivoFull apagados ou na lixeira do Drive
-      if (v.arquivoFull?.driveId) {
-        const chk = await fetch(`https://www.googleapis.com/drive/v3/files/${v.arquivoFull.driveId}?fields=id,trashed`, { headers: { Authorization: "Bearer " + token } });
-        if (!chk.ok || (await chk.json()).trashed) delete v.arquivoFull;
-      }
+      // Remove capítulos ou manuscritos Full que foram apagados ou enviados à lixeira.
+      const fullsVivos = await Promise.all(getManuscritosFull(v).map(async full => {
+        const cleanId = full.driveId.replace(/_\d+$/, "");
+        const chk = await fetch(`https://www.googleapis.com/drive/v3/files/${cleanId}?fields=id,trashed`, { headers: { Authorization: "Bearer " + token } });
+        if (!chk.ok) return null;
+        const meta = await chk.json().catch(() => null);
+        return meta && !meta.trashed ? full : null;
+      }));
+      v.arquivosFull = fullsVivos.filter(Boolean);
+      v.arquivoFull = v.arquivosFull.at(-1) || null;
       v.capitulos = Array.isArray(v.capitulos) ? v.capitulos : [];
       if (v.capitulos.length) {
         const alive = await Promise.all(v.capitulos.map(async c => {
@@ -3156,7 +3223,7 @@ function desenharLogin() {
   let el = $("#login-screen");
   const email = getAuthEmail();
   const allowed = getAllowedEmails();
-  if (!DRIVE_RESTORE_REQUIRED && email && allowed.includes(email)) {
+  if (!DRIVE_RESTORE_REQUIRED && localStorage.getItem("taverna_app_locked") !== "1" && email && allowed.includes(email)) {
     document.body.classList.remove("auth-lock");
     if (LOGIN_ANIM_TM) { clearInterval(LOGIN_ANIM_TM); LOGIN_ANIM_TM = null; }
     if (el) el.remove();
@@ -3166,7 +3233,7 @@ function desenharLogin() {
   if (!el) {
     el = document.createElement("div");
     el.id = "login-screen";
-    el.style.cssText = "position:fixed;inset:0;z-index:9999;background:radial-gradient(circle at 50% 34%,rgba(212,167,89,.13),rgba(42,29,18,.42) 44%,#09070a 82%);display:grid;place-items:center;padding:20px;transition:opacity .65s ease";
+    el.style.cssText = "position:fixed;inset:0;z-index:9999;background:radial-gradient(circle at 50% 34%,#211a16 0%,#140e11 44%,#09070a 82%);display:grid;place-items:center;padding:20px;transition:opacity .65s ease";
     document.body.appendChild(el);
   }
   const googleSvg = `<svg width="18" height="18" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>`;
@@ -3207,6 +3274,7 @@ function desenharLogin() {
       return;
     }
     localStorage.setItem("atelie_auth_email", norm);
+    localStorage.removeItem("taverna_app_locked");
     let restoredDuringLogin = false;
     if (DRIVE_RESTORE_REQUIRED) {
       const button = $("#login-google", el);
@@ -3842,7 +3910,8 @@ function render() {
     const btn = `<button class="${rota === k ? "on" : ""}" data-act="go" data-r="${k}">${i}<span>${n}</span></button>`;
     return k === "publicar" ? btn + `<button data-act="novel-links" title="Abrir páginas da novel em nova aba">${ICON.book}<span>Páginas da novel</span></button>` : btn;
   }).join("")
-    + `<button data-act="sino-pend" style="margin-top:8px;justify-content:space-between"><span>🔔 Pendências</span>${expCount ? `<span class="badge" style="background:#c81e32;color:#fff">${expCount}</span>` : ""}</button>`;
+    + `<button data-act="sino-pend" style="margin-top:8px;justify-content:space-between"><span>🔔 Pendências</span>${expCount ? `<span class="badge" style="background:#c81e32;color:#fff">${expCount}</span>` : ""}</button>`
+    + `<button data-act="app-lock" title="Bloquear o app e voltar para a tela de login"><span>🔒 Bloquear</span></button>`;
   const oldPet = $("#tavern-pet"); if (oldPet) oldPet.remove();
   const v = { painel: vPainel, biblioteca: vBiblioteca, escrever: vEscrever, escrita: vEscrita, publicar: vPublicar, mundo: vMundo, ajustes: vAjustes }[rota];
   const isDocEditor = rota === "escrever" && ((DOC_VIEW && DOC_VIEW.driveId) || rascAtual()?.driveId);
@@ -4107,6 +4176,14 @@ async function exportarVolumeDrive(v, customCaps = null) {
 function getVolumes() {
   if (!Array.isArray(state.volumes)) state.volumes = [];
   return state.volumes;
+}
+function getManuscritosFull(vol) {
+  if (!vol) return [];
+  let lista = Array.isArray(vol.arquivosFull) ? vol.arquivosFull : [];
+  if (vol.arquivoFull?.driveId && !lista.some(f => f?.driveId === vol.arquivoFull.driveId)) lista = [...lista, { ...vol.arquivoFull, id: vol.arquivoFull.id || ("full_" + vol.arquivoFull.driveId) }];
+  vol.arquivosFull = lista.filter(f => f?.driveId).map(f => f.id ? f : { ...f, id: "full_" + f.driveId });
+  vol.arquivoFull = vol.arquivosFull.at(-1) || null;
+  return vol.arquivosFull;
 }
 function fisNode(nome, filhos = [], criarPasta = true) {
   const n = { id: "fis_" + Math.random().toString(36).slice(2, 9), nome, concluido: false, itens: [], filhos };
@@ -4940,23 +5017,14 @@ function vVolumeDetalhe(v) {
     const pubMap = state.publicados || {};
     const selKeys = caps.map((c, idx) => `${v.id}:${c.rascId || c.driveId || idx}`).filter(k => CAP_SEL[k]);
     const allSel = caps.length > 0 && selKeys.length === caps.length;
-    body = `<div class="toprow" style="margin-bottom:14px;gap:10px;flex-wrap:wrap"><h3>Capítulos registrados</h3><div class="row" style="gap:8px;flex-wrap:wrap">${caps.length ? `<button class="btn sm ghost" data-act="cap-sel-all" data-vol="${v.id}">${allSel ? "Desmarcar todos" : "Selecionar todos"}</button>` : ""}${caps.length > 1 ? `<button class="btn sm ghost" data-act="cap-ordenar-full" data-id="${v.id}" title="Reordenar pela ordem do manuscrito completo">↕ Ordenar pelo Full</button>` : ""}<button class="btn sm ghost" data-act="vol-pub-cfg" data-id="${v.id}" title="Configurar prefácio e posfácio de publicação">${ICON.gear}</button><button class="btn sm" data-act="vol-import" data-id="${v.id}">${ICON.refresh} Importar manuscrito</button><button class="btn sm" data-act="vol-dividir-link" data-id="${v.id}" ${caps.length ? `disabled title="Remova os capítulos existentes para dividir novamente"` : ""}>🔗 Dividir a partir de link</button><button class="btn sm primary" data-act="vol-esc" data-id="${v.id}">${ICON.plus} Escrever capítulo</button></div></div>
-      ${v.arquivoFull ? `<section class="panel" style="margin-bottom:14px;border-color:#5b2530;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
-        <div style="cursor:pointer;flex:1" data-act="doc-abrir" data-id="${esc(v.arquivoFull.driveId)}" data-tit="${esc(v.arquivoFull.nome)}" data-vol="${v.id}" data-url="${esc(v.arquivoFull.url || "")}">
-          <div class="eyebrow" style="margin-bottom:2px">ARQUIVO COMPLETO (FULL)</div>
-          <b>${esc(v.arquivoFull.nome)}</b>
-        </div>
-        <div class="row" style="gap:8px">
-          <button class="btn sm primary" data-act="vol-dividir-full" data-id="${v.id}" ${caps.length ? `disabled title="Remova os capítulos existentes para dividir novamente"` : ""}>Dividir em capítulos</button>
-          <button class="btn sm" data-act="doc-abrir" data-id="${esc(v.arquivoFull.driveId)}" data-tit="${esc(v.arquivoFull.nome)}" data-vol="${v.id}" data-url="${esc(v.arquivoFull.url || "")}">Editar</button>
-          <button class="btn sm ghost" data-act="vol-del-full" data-id="${v.id}" title="Desvincular arquivo completo">✕</button>
-        </div>
-      </section>` : ""}
+    const fulls = getManuscritosFull(v);
+    body = `<div class="toprow" style="margin-bottom:14px;gap:10px;flex-wrap:wrap"><h3>Capítulos registrados</h3><div class="row" style="gap:8px;flex-wrap:wrap">${caps.length ? `<button class="btn sm ghost" data-act="cap-sel-all" data-vol="${v.id}">${allSel ? "Desmarcar todos" : "Selecionar todos"}</button>` : ""}<button class="btn sm ghost" data-act="vol-pub-cfg" data-id="${v.id}" title="Configurar prefácio e posfácio de publicação">${ICON.gear}</button><button class="btn sm" data-act="vol-import" data-id="${v.id}">${ICON.refresh} Importar</button><button class="btn sm primary" data-act="vol-esc" data-id="${v.id}">${ICON.plus} Escrever capítulo</button></div></div>
       ${selKeys.length ? `<div class="panel" style="margin-bottom:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;border-color:#c81e32;flex-wrap:wrap">
         <span style="font-size:13px"><b>${selKeys.length}</b> capítulo(s) selecionado(s)</span>
         <div class="row" style="gap:8px;flex-wrap:wrap">
           <button class="btn sm" data-act="cap-batch-recalc" data-vol="${v.id}" title="Recalcular palavras dos capítulos selecionados">↻ Palavras</button>
           <button class="btn sm" data-act="cap-batch-export" data-vol="${v.id}">Exportar (Doc/PDF)</button>
+          ${caps.length > 1 && fulls.length ? `<button class="btn sm" data-act="cap-ordenar-full" data-id="${v.id}" title="Reordenar todos os capítulos conforme o manuscrito Full mais recente">↕ Ordenar pelo Full</button>` : ""}
           <button class="btn sm primary" data-act="cap-batch-pub" data-vol="${v.id}">Marcar como publicado</button>
           <button class="btn sm danger" data-act="cap-batch-del" data-vol="${v.id}">Remover selecionados</button>
         </div>
@@ -4980,7 +5048,9 @@ function vVolumeDetalhe(v) {
           ${c.driveId ? `<button class="btn sm" data-act="doc-abrir" data-id="${esc(c.driveId)}" data-tit="${esc(c.titulo)}" data-vol="${v.id}" data-url="${esc(c.url || "")}">Editar</button>` : c.rascId ? `<button class="btn sm" data-act="vol-abrir-rasc" data-id="${c.rascId}">Abrir no editor</button>` : ""}
         </div>
       </div>`;
-      }).join("") : `<p class="muted">Nenhum capítulo registrado neste volume ainda.</p>`}`;
+      }).join("") : `<p class="muted">Nenhum capítulo registrado neste volume ainda.</p>`}
+      <div style="display:flex;align-items:center;gap:12px;margin:22px 0 14px;color:var(--muted)"><span style="height:1px;flex:1;background:linear-gradient(90deg,transparent,var(--line2))"></span><span class="eyebrow" style="white-space:nowrap">MANUSCRITOS FULL</span><span style="height:1px;flex:1;background:linear-gradient(90deg,var(--line2),transparent)"></span></div>
+      ${fulls.length ? fulls.map(full => `<section class="panel" style="margin-bottom:10px;border-color:#5b2530;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><div style="cursor:pointer;flex:1;min-width:180px" data-act="doc-abrir" data-id="${esc(full.driveId)}" data-tit="${esc(full.nome)}" data-vol="${v.id}" data-url="${esc(full.url || "")}"><b>${esc(full.nome)}</b></div><div class="row" style="gap:8px"><button class="btn sm primary" data-act="vol-dividir-full" data-id="${v.id}" data-full-id="${esc(full.driveId)}">Dividir em capítulos</button><button class="btn sm" data-act="doc-abrir" data-id="${esc(full.driveId)}" data-tit="${esc(full.nome)}" data-vol="${v.id}" data-url="${esc(full.url || "")}">Editar</button><button class="btn sm ghost" data-act="vol-del-full" data-id="${v.id}" data-full-id="${esc(full.driveId)}" title="Desvincular este manuscrito Full">✕</button></div></section>`).join("") : `<p class="muted">Nenhum manuscrito Full importado.</p>`}`;
   } else if (VOL_ABA === "mapas") {
     body = vMapas(v.id);
   } else if (VOL_ABA === "mundo") {
@@ -5696,6 +5766,7 @@ function agenda(lado) {
   return { nome, caps, pub, dias, fila, vazias, publicados: caps.length - fila.length, ate: fila.length ? fila[fila.length - 1].data : null };
 }
 let PUB_VOL = "geral";
+let PUB_ORIGEM = "geral";
 let PUB_Q = "";
 let PUB_SHOW_PUB = false;
 let PUB_SHOW_UNPUB = true;
@@ -5706,8 +5777,47 @@ function getOrigens() {
   }
   return cfg.origens;
 }
+function getOrigensAtivas() { return getOrigens().filter(o => o.ativo !== false); }
+function abrirModalPublicacaoCaps(vol, indices, limparSelecao = false) {
+  const caps = (indices || []).map(i => ({ idx: i, cap: vol?.capitulos?.[i] })).filter(x => x.cap);
+  if (!vol || !caps.length) return;
+  const origens = getOrigensAtivas();
+  state.publicados = state.publicados || {};
+  const getCapId = ({ idx, cap }) => cap.rascId || (vol.id + "_" + idx);
+  const primeiraData = caps.map(x => x.cap.dataPub).find(Boolean) || hoje();
+  const m = document.createElement("div"); m.className = "modal";
+  m.innerHTML = `<div class="mbox" style="max-width:480px"><div class="toprow" style="margin-bottom:10px"><h3>Registrar publicação</h3><button class="btn sm ghost" id="pubcap-close">✕</button></div>
+    <p class="muted" style="margin:0 0 12px">${caps.length === 1 ? esc(caps[0].cap.titulo || "Capítulo") : `${caps.length} capítulos selecionados`}. Informe a data e marque onde foi publicado.</p>
+    <label class="f" for="pubcap-date">Data de publicação</label><input id="pubcap-date" type="date" value="${esc(primeiraData)}" style="width:100%;margin-bottom:14px">
+    <div class="f" style="margin-bottom:6px">Locais de publicação</div><div style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px">${origens.map(o => {
+      const marked = caps.every(x => !!state.publicados[o.id + ":" + getCapId(x)]);
+      return `<label class="row" style="gap:8px;justify-content:flex-start"><input type="checkbox" class="pubcap-origin" data-id="${esc(o.id)}" ${marked ? "checked" : ""}>${esc(o.nome)}</label>`;
+    }).join("")}</div>
+    <div class="mact"><button class="btn" id="pubcap-cancel">Cancelar</button><button class="btn primary" id="pubcap-save">Salvar</button></div></div>`;
+  document.body.appendChild(m);
+  const close = () => m.remove();
+  $("#pubcap-close", m).onclick = close;
+  $("#pubcap-cancel", m).onclick = close;
+  $("#pubcap-save", m).onclick = () => {
+    const date = $("#pubcap-date", m).value;
+    if (!date) { toast("Informe a data de publicação.", true); return; }
+    const marked = new Set([...m.querySelectorAll(".pubcap-origin:checked")].map(el => el.dataset.id));
+    for (const x of caps) {
+      x.cap.dataPub = date;
+      const capId = getCapId(x);
+      for (const o of origens) {
+        const key = o.id + ":" + capId;
+        if (marked.has(o.id)) state.publicados[key] = date;
+        else delete state.publicados[key];
+      }
+      if (limparSelecao) delete CAP_SEL[`${vol.id}:${x.cap.rascId || x.cap.driveId || x.idx}`];
+    }
+    save(); close(); render(); toast(`${caps.length} capítulo(s) atualizado(s) na publicação.`);
+  };
+}
 function vPublicar() {
   const origens = getOrigens();
+  const origensAtivas = origens.filter(o => o.ativo !== false);
   const vols = getVolumes();
   let caps = [];
   vols.forEach(v => {
@@ -5720,7 +5830,7 @@ function vPublicar() {
   const vis = caps.filter(c => {
     if (PUB_VOL !== "geral" && c.volId !== PUB_VOL) return false;
     if (qLow && !c.titulo.toLowerCase().includes(qLow) && !c.volNome.toLowerCase().includes(qLow)) return false;
-    const isPub = origens.some(o => !!pubMap[o.id + ":" + c.id]);
+    const isPub = PUB_ORIGEM === "geral" ? origens.some(o => !!pubMap[o.id + ":" + c.id]) : !!pubMap[PUB_ORIGEM + ":" + c.id];
     if (isPub && !PUB_SHOW_PUB) return false;
     if (!isPub && !PUB_SHOW_UNPUB) return false;
     return true;
@@ -5731,7 +5841,7 @@ function vPublicar() {
     ${origens.map(o => `<div class="panel">
       <div class="row" style="justify-content:space-between;margin-bottom:12px">
         <input type="text" class="pnome" value="${esc(o.nome)}" data-chg="orig-nome" data-id="${o.id}" placeholder="Ex.: Wattpad, Amazon…">
-        ${origens.length > 1 ? `<button class="btn sm ghost" data-act="pub-del-orig" data-id="${o.id}" title="Remover origem">✕</button>` : ""}
+        <div class="row" style="gap:6px"><button class="btn sm ${o.ativo === false ? "ghost" : "primary"}" data-act="pub-orig-toggle" data-id="${o.id}" title="${o.ativo === false ? "Ativar origem" : "Inativar origem"}">${o.ativo === false ? "Inativa" : "Ativa"}</button>${origens.length > 1 ? `<button class="btn sm ghost" data-act="pub-del-orig" data-id="${o.id}" title="Remover origem">✕</button>` : ""}</div>
       </div>
       <label class="f" style="margin-top:0">Dias de publicação</label>
       <div class="chips">${DIAS.map(([d, n]) => `<span class="chip sm ${(o.dias || []).includes(d) ? "on" : ""}" data-act="orig-dia" data-id="${o.id}" data-d="${d}">${n}</span>`).join("")}</div>
@@ -5750,6 +5860,10 @@ function vPublicar() {
       <span class="chip ${PUB_VOL === "geral" ? "on" : ""}" data-act="pub-vol" data-id="geral">Geral</span>
       ${vols.map(v => `<span class="chip ${PUB_VOL === v.id ? "on" : ""}" data-act="pub-vol" data-id="${v.id}">${esc(v.nome)}</span>`).join("")}
     </div>
+    <div class="chips" style="margin:-6px 0 14px">
+      <span class="chip ${PUB_ORIGEM === "geral" ? "on" : ""}" data-act="pub-origem" data-id="geral">Todas as origens</span>
+      ${origens.map(o => `<span class="chip ${PUB_ORIGEM === o.id ? "on" : ""}" data-act="pub-origem" data-id="${o.id}" title="${o.ativo === false ? "Origem inativa; exibindo histórico" : "Filtrar por origem"}">${esc(o.nome)}${o.ativo === false ? " · inativa" : ""}</span>`).join("")}
+    </div>
     ${vis.length ? `<div style="display:flex;flex-direction:column;gap:8px">
       ${vis.map(c => `<div class="panel" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div style="flex:1;min-width:200px">
@@ -5758,7 +5872,7 @@ function vPublicar() {
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center">
           <input type="date" value="${esc(c.dataPub || "")}" data-chg="cap-datapub" data-vol="${c.volId}" data-idx="${c.idx}" title="Data de publicação / agendamento" style="font-size:12px;padding:4px 8px;border-radius:8px;border:1px solid var(--line2);background:var(--bg2);color:var(--text)">
-          ${origens.map(o => {
+          ${origensAtivas.map(o => {
             const key = o.id + ":" + c.id;
             const on = !!pubMap[key];
             return `<button class="btn sm ${on ? "primary" : "ghost"}" data-act="pub-tog" data-key="${key}">${esc(o.nome)}${on ? " ✓" : ""}</button>`;
@@ -7746,15 +7860,16 @@ const ACT = {
   "vol-esc": a => { rota = "escrever"; const r = rascAtual(); if (r) r.volumeId = a.dataset.id; render(); },
   "vol-docs": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) abrirSeletorDrive(v); },
   "vol-import": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) abrirImportarManuscritoModal(v); },
+  "vol-add-full": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) abrirSeletorDrive(v, "full"); },
   "vol-dividir-link": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) dividirLinkDrive(v); },
   "dividir-link-editor": a => { const v = getVolumes().find(x => x.id === a.dataset.vol); if (v) dividirLinkDrive(v); },
   "vol-dividir-full": a => {
     const v = getVolumes().find(x => x.id === a.dataset.id);
-    if (!v?.arquivoFull?.driveId) return;
-    if ((v.capitulos || []).length) { toast("Só é possível dividir quando não há capítulos registrados.", true); return; }
-    lerManuscritoDrivePorId(v, v.arquivoFull.driveId, true);
+    const full = getManuscritosFull(v).find(f => f.driveId === a.dataset.fullId);
+    if (!full?.driveId) return;
+    lerManuscritoDrivePorId(v, full.driveId, true);
   },
-  "vol-del-full": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v && confirm("Desvincular o arquivo completo deste volume?")) { marcarExcluido("full:" + v.id, ...(v.arquivoFull?.driveId ? ["cap:" + v.arquivoFull.driveId.replace(/_\d+$/, "")] : [])); delete v.arquivoFull; save(); render(); } },
+  "vol-del-full": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v && confirm("Desvincular este manuscrito Full do volume?")) { const full = getManuscritosFull(v).find(f => f.driveId === a.dataset.fullId); if (full) { marcarExcluido("full:" + full.driveId.replace(/_\d+$/, "")); v.arquivosFull = getManuscritosFull(v).filter(f => f.driveId !== full.driveId); v.arquivoFull = v.arquivosFull.at(-1) || null; save(); render(); } } },
   "vol-abrir-rasc": a => { state.rascAtual = a.dataset.id; rota = "escrever"; render(); },
   "vol-copy-anx": a => { const v = getVolumes().find(x => x.id === a.dataset.id); if (v) copiarAnexosForaDaPasta(v); },
   "anx-secao": a => { const nome = prompt("Nome da seção:"); if (!nome) return; const v = getVolumes().find(x => x.id === a.dataset.id); if (!v) return; v.anexos = v.anexos || []; v.anexos.push({ id: "sec_" + Date.now().toString(36), nome: nome.trim(), criarPasta: true, itens: [], filhos: [] }); save(); render(); },
@@ -7964,7 +8079,7 @@ const ACT = {
     let arquivoLocal = null;
     try {
       // Sem arquivo completo vinculado, a ordem vem de um .docx escolhido na hora.
-      if (!v.arquivoFull?.driveId) {
+      if (!getManuscritosFull(v).length) {
         arquivoLocal = await pegarArquivoDocx();
         if (!arquivoLocal) return;
       }
@@ -7981,14 +8096,7 @@ const ACT = {
       esconderLoading();
       toast((err && err.message) || "Não foi possível reordenar os capítulos.", true);
     }
-  },  "cap-pub-one": a => {
-    const v = getVolumes().find(x => x.id === a.dataset.vol); const idx = Number(a.dataset.idx); const c = v?.capitulos?.[idx]; if (!c) return;
-    const origens = getOrigens(); const capId = c.rascId || (v.id + "_" + idx);
-    state.publicados = state.publicados || {};
-    const anyOn = origens.some(o => !!state.publicados[o.id + ":" + capId]);
-    origens.forEach(o => { state.publicados[o.id + ":" + capId] = !anyOn; });
-    save(); render();
-  },
+  },  "cap-pub-one": a => { const v = getVolumes().find(x => x.id === a.dataset.vol); if (v) abrirModalPublicacaoCaps(v, [Number(a.dataset.idx)]); },
   "rd-vols": () => { if (READER) { READER.volIdx = null; READER.idx = null; render(); } },
   "rd-vol-open": a => { if (READER) { READER.volIdx = Number(a.dataset.vidx) || 0; READER.idx = null; render(); } },
   "rd-list": () => { if (READER) { READER.idx = null; render(); } },
@@ -8214,17 +8322,9 @@ const ACT = {
   },
   "cap-batch-pub": a => {
     const v = getVolumes().find(x => x.id === a.dataset.vol); if (!v?.capitulos?.length) return;
-    const origens = getOrigens(); state.publicados = state.publicados || {};
-    let count = 0;
-    v.capitulos.forEach((c, idx) => {
-      const selKey = `${v.id}:${c.rascId || c.driveId || idx}`;
-      if (!CAP_SEL[selKey]) return;
-      const capId = c.rascId || (v.id + "_" + idx);
-      origens.forEach(o => { state.publicados[o.id + ":" + capId] = true; });
-      CAP_SEL[selKey] = false;
-      count++;
-    });
-    save(); render(); toast(`${count} capítulo(s) marcado(s) como publicado(s)!`);
+    const indices = v.capitulos.map((c, idx) => CAP_SEL[`${v.id}:${c.rascId || c.driveId || idx}`] ? idx : -1).filter(idx => idx >= 0);
+    if (!indices.length) { toast("Selecione pelo menos um capítulo.", true); return; }
+    abrirModalPublicacaoCaps(v, indices, true);
   },
   "cap-batch-del": async a => {
     const v = getVolumes().find(x => x.id === a.dataset.vol); if (!v?.capitulos?.length) return;
@@ -8259,6 +8359,11 @@ const ACT = {
   },
   "psec-done-tog": () => { PSEC_SHOW_DONE = !PSEC_SHOW_DONE; render(); },
   "sino-pend": () => abrirSinoPendencias(),
+  "app-lock": () => {
+    if ($("#esc-ed")) salvarEditor(true);
+    localStorage.setItem("taverna_app_locked", "1");
+    render();
+  },
   "imersivo-tog": () => { state.settings.imersivo = !state.settings.imersivo; save(); render(); toast(state.settings.imersivo ? "Modo imersivo da Taverna ativado!" : "Modo imersivo desativado."); },
   "shim-tog": a => { const k = a.dataset.who === "ana" ? "shimAna" : "shimGato"; state.settings[k] = !state.settings[k]; save(); desenharRodape(); },
   "tog-side": () => { state.settings.hideSide = !state.settings.hideSide; save(); render(); },
@@ -8377,10 +8482,12 @@ const ACT = {
   "mundo-scan": () => varrerCapitulosMundo(),
   "desvincular": () => { if (confirm("Desvincular este projeto do navegador? Seus dados no Google Drive não serão apagados.")) { state.obra = null; save(); render(); toast("Projeto desvinculado."); } },
   "onboard-test": () => { ONBOARD_PREVIEW_ONLY = !!state.settings.onboardingDone; state.settings.forceOnboarding = true; save(); render(); },
-  "pub-add-orig": () => { const origs = getOrigens(); origs.push({ id: "orig_" + Date.now().toString(36), nome: "Nova origem", dias: [] }); save(); render(); },
-  "pub-del-orig": a => { const cfg = pubCfg(); cfg.origens = getOrigens().filter(o => o.id !== a.dataset.id); save(); render(); },
+  "pub-add-orig": () => { const origs = getOrigens(); origs.push({ id: "orig_" + Date.now().toString(36), nome: "Nova origem", dias: [], ativo: true }); save(); render(); },
+  "pub-del-orig": a => { const cfg = pubCfg(); cfg.origens = getOrigens().filter(o => o.id !== a.dataset.id); if (PUB_ORIGEM === a.dataset.id) PUB_ORIGEM = "geral"; save(); render(); },
+  "pub-orig-toggle": a => { const o = getOrigens().find(x => x.id === a.dataset.id); if (o) { o.ativo = o.ativo === false; save(); render(); } },
   "orig-dia": a => { const o = getOrigens().find(x => x.id === a.dataset.id); if (!o) return; o.dias = o.dias || []; const d = Number(a.dataset.d); const i = o.dias.indexOf(d); if (i >= 0) o.dias.splice(i, 1); else o.dias.push(d); save(); render(); },
   "pub-vol": a => { PUB_VOL = a.dataset.id; render(); },
+  "pub-origem": a => { PUB_ORIGEM = a.dataset.id; render(); },
   "pub-tog": a => { state.publicados = state.publicados || {}; state.publicados[a.dataset.key] = !state.publicados[a.dataset.key]; save(); render(); },
   "pub-f-pub": () => { PUB_SHOW_PUB = !PUB_SHOW_PUB; render(); },
   "pub-f-unpub": () => { PUB_SHOW_UNPUB = !PUB_SHOW_UNPUB; render(); },
