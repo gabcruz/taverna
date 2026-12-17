@@ -8006,21 +8006,17 @@ function cmpRun() {
   const pairs = cmpLCS(A, B, (p, q) => cmpNorm(p) === cmpNorm(q));
   const rows = []; let i = 0, j = 0;
   const gap = (ei, ej) => {
-    const ra = A.slice(i, ei), rb = B.slice(j, ej);
-    let bi = 0;
-    for (let t = 0; t < ra.length; t++) {
-      let paired = false;
-      if (bi < rb.length) {
-        const w = cmpWords(ra[t], rb[bi]);
-        if (w.ratio >= 0.3) { rows.push({ t: "chg", ha: w.ha, hb: w.hb }); bi++; paired = true; }
-      }
-      if (!paired) rows.push({ t: "del", ha: esc(ra[t]) });
+    const na = ei - i, nb = ej - j, k = Math.max(na, nb);
+    for (let t = 0; t < k; t++) {
+      const ia = t < na ? i + t : -1, ib = t < nb ? j + t : -1;
+      if (ia >= 0 && ib >= 0) { const w = cmpWords(A[ia], B[ib]); rows.push({ t: "chg", ha: w.ha, hb: w.hb, ia, ib }); }
+      else if (ia >= 0) rows.push({ t: "del", ha: esc(A[ia]), ia, ib: -1 });
+      else rows.push({ t: "add", hb: esc(B[ib]), ia: -1, ib });
     }
-    for (; bi < rb.length; bi++) rows.push({ t: "add", hb: esc(rb[bi]) });
   };
   for (const [pi, pj] of pairs) {
     gap(pi, pj);
-    rows.push({ t: "eq", ha: esc(A[pi]), hb: esc(B[pj]) });
+    rows.push({ t: "eq", ha: esc(A[pi]), hb: esc(B[pj]), ia: pi, ib: pj });
     i = pi + 1; j = pj + 1;
   }
   gap(A.length, B.length);
@@ -8041,16 +8037,23 @@ function cmpStyle() {
 #cmp-panel .cmp-col{display:flex;flex-direction:column;min-height:0;gap:4px}
 #cmp-panel .cmp-res{flex:1;min-height:0;overflow:auto}
 #cmp-panel .cmp-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:6px}
-#cmp-panel .cmp-row>div{padding:8px 10px;border-radius:8px;font-size:13px;line-height:1.55;border:1px solid transparent;min-height:20px}
+#cmp-panel .cmp-head{cursor:grab;user-select:none;touch-action:none}
+#cmp-panel .cmp-row>div{position:relative;padding:8px 10px 8px 38px;border-radius:8px;font-size:13px;line-height:1.55;border:1px solid transparent;min-height:20px}
 #cmp-panel .cmp-row.eq>div{background:rgba(255,255,255,.03);opacity:.7}
 #cmp-panel .cmp-row.chg>div{background:rgba(212,166,74,.14);border-color:rgba(212,166,74,.55)}
 #cmp-panel .cmp-row.del>div:first-child{background:rgba(200,30,50,.16);border-color:rgba(200,30,50,.55)}
 #cmp-panel .cmp-row.add>div:last-child{background:rgba(60,170,90,.16);border-color:rgba(60,170,90,.55)}
 #cmp-panel .cmp-row.cur>div{outline:2px solid #f3d285}
+#cmp-panel .cmp-n{position:absolute;left:8px;top:9px;min-width:22px;text-align:center;font-size:10px;font-weight:700;color:var(--muted,#9a93a6);background:rgba(255,255,255,.08);border-radius:5px;padding:1px 4px}
 #cmp-panel mark.cmp-d{background:rgba(200,30,50,.55);color:#fff;border-radius:3px;padding:0 2px}
 #cmp-panel mark.cmp-a{background:rgba(60,170,90,.55);color:#fff;border-radius:3px;padding:0 2px}
 #cmp-panel .cmp-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}`;
   document.head.appendChild(st);
+}
+function cmpPos(p) {
+  if (CMP.x == null) return;
+  p.style.left = CMP.x + "px"; p.style.top = CMP.y + "px";
+  p.style.right = "auto"; p.style.bottom = "auto";
 }
 function cmpRender() {
   cmpStyle();
@@ -8059,6 +8062,18 @@ function cmpRender() {
   if (!p) {
     p = document.createElement("div"); p.id = "cmp-panel";
     document.body.appendChild(p);
+    p.addEventListener("pointerdown", e => {
+      const h = e.target.closest(".cmp-head"); if (!h || e.target.closest("button")) return;
+      const r = p.getBoundingClientRect(), dx = e.clientX - r.left, dy = e.clientY - r.top;
+      h.setPointerCapture(e.pointerId); e.preventDefault();
+      const mv = ev => {
+        CMP.x = Math.max(0, Math.min(window.innerWidth - 80, ev.clientX - dx));
+        CMP.y = Math.max(0, Math.min(window.innerHeight - 40, ev.clientY - dy));
+        cmpPos(p);
+      };
+      const up = () => { h.removeEventListener("pointermove", mv); h.removeEventListener("pointerup", up); };
+      h.addEventListener("pointermove", mv); h.addEventListener("pointerup", up);
+    });
     p.addEventListener("input", e => { if (e.target.id === "cmp-a") CMP.a = e.target.value; if (e.target.id === "cmp-b") CMP.b = e.target.value; });
     p.addEventListener("change", e => { if (e.target.id === "cmp-only") { CMP.onlyDiff = e.target.checked; cmpRender(); } });
     p.addEventListener("click", e => {
@@ -8075,6 +8090,7 @@ function cmpRender() {
     });
   }
   p.classList.toggle("min", CMP.min);
+  cmpPos(p);
   const diffs = CMP.result ? CMP.result.rows.filter(r => r.t !== "eq").length : 0;
   const head = `<div class="cmp-head"><b style="font-size:13px">🔍 Comparar textos</b>${CMP.result ? `<span class="faint" style="font-size:12px">${diffs} diferença(s)</span>` : ""}<div class="grow" style="flex:1"></div><button class="btn sm ghost" data-cmp="min" title="${CMP.min ? "Restaurar" : "Minimizar"}">${CMP.min ? "▢" : "—"}</button><button class="btn sm ghost" data-cmp="close" title="Fechar">✕</button></div>`;
   if (CMP.min) { p.innerHTML = head; return; }
@@ -8086,7 +8102,7 @@ function cmpRender() {
     </div><div class="cmp-bar"><button class="btn sm primary" data-cmp="run">Comparar</button><button class="btn sm ghost" data-cmp="clear">Limpar</button></div></div>`;
   } else {
     const rows = CMP.result.rows.map((r, i) => ({ r, i })).filter(x => !CMP.onlyDiff || x.r.t !== "eq");
-    const html = rows.map(({ r, i }) => `<div class="cmp-row ${r.t}${i === CMP.cur ? " cur" : ""}" data-i="${i}"><div>${r.ha || ""}</div><div>${r.hb || ""}</div></div>`).join("");
+    const html = rows.map(({ r, i }) => `<div class="cmp-row ${r.t}${i === CMP.cur ? " cur" : ""}" data-i="${i}"><div>${r.ia >= 0 ? `<span class="cmp-n">${r.ia + 1}</span>` : ""}${r.ha || ""}</div><div>${r.ib >= 0 ? `<span class="cmp-n">${r.ib + 1}</span>` : ""}${r.hb || ""}</div></div>`).join("");
     body = `<div class="cmp-body"><div class="cmp-bar"><button class="btn sm ghost" data-cmp="edit">← Editar textos</button><button class="btn sm" data-cmp="prev">↑ Anterior</button><button class="btn sm" data-cmp="next">↓ Próxima diferença</button><label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="cmp-only" ${CMP.onlyDiff ? "checked" : ""}> Só diferenças</label><span class="faint">A: ${CMP.result.nA} parágrafos · B: ${CMP.result.nB} parágrafos</span></div>
       <div class="cmp-res" id="cmp-res">${html || '<p class="faint">Nenhuma diferença encontrada. Os textos são iguais.</p>'}</div></div>`;
   }
