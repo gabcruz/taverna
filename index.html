@@ -6995,6 +6995,7 @@ function vEscrever() {
     return `<div class="esc-tool">
       <button class="btn sm ghost" data-act="doc-fechar">← Voltar</button>
       <b style="font-size:14px">${esc(DOC_VIEW.titulo || "Documento")}</b>
+      <button class="btn sm ghost" data-act="doc-renomear" title="Renomear capítulo no app">✏️</button>
       <div class="grow"></div>
       ${hasPrev ? `<button class="btn sm ghost" data-act="doc-prev">← Anterior</button>` : ""}
       ${hasNext ? `<button class="btn sm ghost" data-act="doc-next">Próximo →</button>` : isLast ? `<button class="btn sm primary" data-act="doc-novo">+ Novo capítulo</button>` : ""}
@@ -8700,6 +8701,19 @@ const ACT = {
     if (!DOC_VIEW) return;
     const v = getVolumes().find(x => x.id === DOC_VIEW.volId) || getVolumes()[0];
     previsualizarPublicacao(v, { driveId: DOC_VIEW.driveId, titulo: DOC_VIEW.titulo });
+  },
+  "doc-renomear": () => {
+    if (!DOC_VIEW) return;
+    const novo = prompt("Novo nome do capítulo:", DOC_VIEW.titulo || "");
+    if (novo === null) return;
+    const limpo = novo.trim();
+    if (!limpo) return;
+    DOC_VIEW.titulo = limpo;
+    const v = getVolumes().find(x => x.id === DOC_VIEW.volId);
+    const cap = v?.capitulos?.find(c => c.driveId === DOC_VIEW.driveId);
+    if (cap) cap.titulo = limpo;
+    save(); render();
+    toast("Nome do capítulo atualizado!");
   },
   "psec-done-tog": () => { PSEC_SHOW_DONE = !PSEC_SHOW_DONE; render(); },
   "sino-pend": () => abrirSinoPendencias(),
