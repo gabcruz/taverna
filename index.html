@@ -8036,7 +8036,11 @@ function cmpStyle() {
 #cmp-panel textarea{width:100%;height:100%;resize:none;background:var(--bg2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit;font-size:13px;box-sizing:border-box}
 #cmp-panel .cmp-col{display:flex;flex-direction:column;min-height:0;gap:4px}
 #cmp-panel .cmp-res{flex:1;min-height:0;overflow:auto}
-#cmp-panel .cmp-row{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:6px}
+#cmp-panel .cmp-row{display:grid;grid-template-columns:1fr 38px 1fr;gap:6px;margin-bottom:6px}
+#cmp-panel .cmp-row>.cmp-mid{background:none!important;border:0!important;padding:0!important;display:flex;flex-direction:column;gap:2px;align-items:center;justify-content:center;opacity:1}
+#cmp-panel .cmp-mid .btn{padding:1px 6px;min-width:0}
+#cmp-panel .cmp-t{outline:none;display:block;white-space:pre-wrap;min-height:1em}
+#cmp-panel .cmp-t:focus{background:rgba(255,255,255,.06);border-radius:4px}
 #cmp-panel .cmp-head{cursor:grab;user-select:none;touch-action:none}
 #cmp-panel .cmp-row>div{position:relative;padding:8px 10px 8px 38px;border-radius:8px;font-size:13px;line-height:1.55;border:1px solid transparent;min-height:20px}
 #cmp-panel .cmp-row.eq>div{background:rgba(255,255,255,.03);opacity:.7}
@@ -8076,9 +8080,10 @@ function cmpRender() {
     });
     p.addEventListener("input", e => { if (e.target.id === "cmp-a") CMP.a = e.target.value; if (e.target.id === "cmp-b") CMP.b = e.target.value; });
     p.addEventListener("change", e => { if (e.target.id === "cmp-only") { CMP.onlyDiff = e.target.checked; cmpRender(); } });
-    p.addEventListener("click", e => {
-      const b = e.target.closest("[data-cmp]"); if (!b) return;
+    const cmpAct = (b) => {
       const a = b.dataset.cmp;
+      const ed = document.activeElement;
+      if (ed && ed.classList && ed.classList.contains("cmp-t")) { cmpCommit(ed); ed.dataset.done = "1"; }
       if (a === "min") CMP.min = !CMP.min;
       else if (a === "close") CMP.open = false;
       else if (a === "run") { cmpRun(); }
@@ -8086,7 +8091,39 @@ function cmpRender() {
       else if (a === "clear") { CMP.a = ""; CMP.b = ""; CMP.result = null; }
       else if (a === "next") { cmpNext(1); return; }
       else if (a === "prev") { cmpNext(-1); return; }
+      else if (a === "copyA" || a === "copyB") {
+        const txt = cmpParas(a === "copyA" ? CMP.a : CMP.b).join("\n\n");
+        const done = () => toast("Texto " + (a === "copyA" ? "A" : "B") + " copiado!");
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done, () => toast("N\u00e3o foi poss\u00edvel copiar.", true));
+        else { const ta = document.createElement("textarea"); ta.value = txt; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); done(); }
+        return;
+      }
+      else if (["toA", "toB", "delA", "delB"].includes(a)) cmpRowOp(a, +b.dataset.i);
       cmpRender();
+    };
+    p.addEventListener("mousedown", e => {
+      const b = e.target.closest("[data-cmp]"); if (!b) return;
+      e.preventDefault(); cmpAct(b);
+    });
+    p.addEventListener("click", e => {
+      const b = e.target.closest("[data-cmp]"); if (!b || e.detail !== 0) return;
+      cmpAct(b);
+    });
+    p.addEventListener("focusin", e => {
+      const t = e.target; if (!t.classList || !t.classList.contains("cmp-t")) return;
+      const arr = cmpParas(t.dataset.side === "a" ? CMP.a : CMP.b);
+      t.dataset.orig = t.innerHTML; t.dataset.done = "";
+      t.textContent = arr[+t.dataset.p] || "";
+    });
+    p.addEventListener("focusout", e => {
+      const t = e.target; if (!t.classList || !t.classList.contains("cmp-t") || t.dataset.done || !t.isConnected) return;
+      t.dataset.done = "1";
+      if (cmpCommit(t)) { cmpRun(); cmpRender(); } else t.innerHTML = t.dataset.orig;
+    });
+    p.addEventListener("paste", e => {
+      if (!e.target.classList || !e.target.classList.contains("cmp-t")) return;
+      e.preventDefault();
+      document.execCommand("insertText", false, (e.clipboardData || window.clipboardData).getData("text"));
     });
   }
   p.classList.toggle("min", CMP.min);
@@ -8102,11 +8139,36 @@ function cmpRender() {
     </div><div class="cmp-bar"><button class="btn sm primary" data-cmp="run">Comparar</button><button class="btn sm ghost" data-cmp="clear">Limpar</button></div></div>`;
   } else {
     const rows = CMP.result.rows.map((r, i) => ({ r, i })).filter(x => !CMP.onlyDiff || x.r.t !== "eq");
-    const html = rows.map(({ r, i }) => `<div class="cmp-row ${r.t}${i === CMP.cur ? " cur" : ""}" data-i="${i}"><div>${r.ia >= 0 ? `<span class="cmp-n">${r.ia + 1}</span>` : ""}${r.ha || ""}</div><div>${r.ib >= 0 ? `<span class="cmp-n">${r.ib + 1}</span>` : ""}${r.hb || ""}</div></div>`).join("");
-    body = `<div class="cmp-body"><div class="cmp-bar"><button class="btn sm ghost" data-cmp="edit">← Editar textos</button><button class="btn sm" data-cmp="prev">↑ Anterior</button><button class="btn sm" data-cmp="next">↓ Próxima diferença</button><label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="cmp-only" ${CMP.onlyDiff ? "checked" : ""}> Só diferenças</label><span class="faint">A: ${CMP.result.nA} parágrafos · B: ${CMP.result.nB} parágrafos</span></div>
+    const cell = (side, idx, h) => idx >= 0 ? `<div class="cmp-cell"><span class="cmp-n">${idx + 1}</span><span class="cmp-t" contenteditable="true" spellcheck="false" data-side="${side}" data-p="${idx}">${h || ""}</span></div>` : `<div class="cmp-cell"></div>`;
+    const mid = (r, i) => r.t === "eq" ? `<div class="cmp-mid"></div>` : `<div class="cmp-mid">${r.ia >= 0 ? `<button class="btn sm ghost" data-cmp="toB" data-i="${i}" title="Usar o par\u00e1grafo do A no B">\u2192</button>` : ""}${r.ib >= 0 ? `<button class="btn sm ghost" data-cmp="toA" data-i="${i}" title="Usar o par\u00e1grafo do B no A">\u2190</button>` : ""}${r.t === "del" ? `<button class="btn sm ghost" data-cmp="delA" data-i="${i}" title="Remover este par\u00e1grafo do A">\ud83d\uddd1</button>` : ""}${r.t === "add" ? `<button class="btn sm ghost" data-cmp="delB" data-i="${i}" title="Remover este par\u00e1grafo do B">\ud83d\uddd1</button>` : ""}</div>`;
+    const html = rows.map(({ r, i }) => `<div class="cmp-row ${r.t}${i === CMP.cur ? " cur" : ""}" data-i="${i}">${cell("a", r.ia, r.ha)}${mid(r, i)}${cell("b", r.ib, r.hb)}</div>`).join("");
+    body = `<div class="cmp-body"><div class="cmp-bar"><button class="btn sm ghost" data-cmp="edit">← Editar textos</button><button class="btn sm" data-cmp="prev">↑ Anterior</button><button class="btn sm" data-cmp="next">↓ Próxima diferença</button><label style="display:flex;gap:4px;align-items:center"><input type="checkbox" id="cmp-only" ${CMP.onlyDiff ? "checked" : ""}> Só diferenças</label><button class="btn sm" data-cmp="copyA" title="Copiar o texto A (com os ajustes)">\ud83d\udccb Copiar A</button><button class="btn sm" data-cmp="copyB" title="Copiar o texto B (com os ajustes)">\ud83d\udccb Copiar B</button><span class="faint">A: ${CMP.result.nA} parágrafos · B: ${CMP.result.nB} parágrafos</span></div>
       <div class="cmp-res" id="cmp-res">${html || '<p class="faint">Nenhuma diferença encontrada. Os textos são iguais.</p>'}</div></div>`;
   }
+  const keepScroll = document.getElementById("cmp-res")?.scrollTop;
   p.innerHTML = head + body;
+  if (keepScroll) { const rs = document.getElementById("cmp-res"); if (rs) rs.scrollTop = keepScroll; }
+}
+function cmpCommit(el) {
+  const side = el.dataset.side, idx = +el.dataset.p;
+  const arr = cmpParas(side === "a" ? CMP.a : CMP.b);
+  const txt = el.innerText.replace(/\u00a0/g, " ").trim();
+  if (txt === arr[idx]) return false;
+  if (!txt) arr.splice(idx, 1); else arr[idx] = txt;
+  const s = arr.join("\n\n");
+  if (side === "a") CMP.a = s; else CMP.b = s;
+  return true;
+}
+function cmpRowOp(op, i) {
+  const rows = CMP.result.rows, row = rows[i]; if (!row) return;
+  const A = cmpParas(CMP.a), B = cmpParas(CMP.b);
+  const posIn = key => { for (let k = i - 1; k >= 0; k--) { const v = rows[k][key]; if (v >= 0) return v + 1; } return 0; };
+  if (op === "toB") { const t = A[row.ia]; if (row.ib >= 0) B[row.ib] = t; else B.splice(posIn("ib"), 0, t); }
+  else if (op === "toA") { const t = B[row.ib]; if (row.ia >= 0) A[row.ia] = t; else A.splice(posIn("ia"), 0, t); }
+  else if (op === "delA") A.splice(row.ia, 1);
+  else if (op === "delB") B.splice(row.ib, 1);
+  CMP.a = A.join("\n\n"); CMP.b = B.join("\n\n");
+  cmpRun();
 }
 function cmpNext(dir) {
   if (!CMP.result) return;
