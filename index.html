@@ -5297,6 +5297,7 @@ function vVolumeDetalhe(v) {
           <button class="btn sm" data-act="cap-batch-recalc" data-vol="${v.id}" title="Recalcular palavras dos capítulos selecionados">↻ Palavras</button>
           <button class="btn sm" data-act="cap-batch-rename" data-vol="${v.id}" title="Renomear no app com o mesmo nome do arquivo no Drive">✏️ Renomear pelo arquivo</button>
           <button class="btn sm" data-act="cap-batch-export" data-vol="${v.id}">Exportar (Doc/PDF)</button>
+          ${caps.length > 1 ? `<button class="btn sm" data-act="cap-ordenar-num" data-id="${v.id}" title="Reordenar todos os capítulos pelo número que aparece no título">↕ Ordenar por número</button>` : ""}
           ${caps.length > 1 && fulls.length ? `<button class="btn sm" data-act="cap-ordenar-full" data-id="${v.id}" title="Reordenar todos os capítulos conforme o manuscrito Full mais recente">↕ Ordenar pelo Full</button>` : ""}
           <button class="btn sm primary" data-act="cap-batch-pub" data-vol="${v.id}">Marcar como publicado</button>
           <button class="btn sm danger" data-act="cap-batch-del" data-vol="${v.id}">Remover selecionados</button>
@@ -8627,6 +8628,24 @@ const ACT = {
     const allSel = keys.every(k => CAP_SEL[k]);
     keys.forEach(k => { CAP_SEL[k] = !allSel; });
     render();
+  },
+  "cap-ordenar-num": a => {
+    const v = getVolumes().find(x => x.id === a.dataset.id);
+    if (!v || (v.capitulos || []).length < 2) { toast("É preciso ter pelo menos dois capítulos neste volume.", true); return; }
+    const numDe = t => {
+      const s = String(t || "").trim();
+      if (/^pr[óo]logo/i.test(s)) return 0;
+      const m = s.match(/\d+(?:[.,]\d+)?/);
+      return m ? parseFloat(m[0].replace(",", ".")) : null;
+    };
+    const itens = v.capitulos.map((c, i) => ({ c, i, n: numDe(c.titulo) }));
+    const com = itens.filter(x => x.n !== null).sort((x, y) => x.n - y.n || x.i - y.i);
+    const sem = itens.filter(x => x.n === null);
+    const novo = [...com, ...sem];
+    if (!novo.some((x, k) => x.i !== k)) { toast("A ordem já está por número."); return; }
+    v.capitulos = novo.map(x => x.c);
+    save(); render();
+    toast(`${com.length} capítulo(s) ordenado(s) por número.${sem.length ? ` ${sem.length} sem número no título ficaram no fim.` : ""}`);
   },
   "cap-ordenar-full": async a => {
     const v = getVolumes().find(x => x.id === a.dataset.id);
